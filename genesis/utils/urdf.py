@@ -199,11 +199,14 @@ def parse_urdf(morph, surface):
                 mesh_path = urdfpy.utils.get_filename(parent_dir, geometry.filename)
                 tmeshes = geometry.meshes
                 metadatas = [{"mesh_path": mesh_path} for _ in tmeshes]
+                mesh_surfaces = [None for _ in tmeshes]
                 if mesh_path.lower().endswith(gs.options.morphs.GLTF_FORMATS):
                     meshes = gltf_utils.parse_mesh_glb(
                         mesh_path, group_by_material=False, scale=None, is_mesh_zup=True, surface=surface
                     )
-                    tmeshes, metadatas = zip(*[(mesh.trimesh, mesh.metadata) for mesh in meshes])
+                    tmeshes, metadatas, mesh_surfaces = zip(
+                        *[(mesh.trimesh, mesh.metadata, mesh.surface) for mesh in meshes]
+                    )
 
                 # Compute the absolute scale of the geometry
                 scale = float(morph.scale)
@@ -238,12 +241,14 @@ def parse_urdf(morph, surface):
 
                 scale = morph.scale
                 metadatas = [{}]
+                mesh_surfaces = [None]
                 is_mesh_zup = True
 
             # Each mesh is one RigidGeom in genesis
-            for tmesh, metadata in zip(tmeshes, metadatas, strict=True):
+            for tmesh, metadata, mesh_surface in zip(tmeshes, metadatas, mesh_surfaces, strict=True):
                 # Overwrite surface color by original color specified in URDF file only if necessary
                 is_urdf_material = False
+                is_mesh_material = False
                 if geom_is_col:
                     geom_surface = gs.surfaces.Collision()
                 elif (
@@ -254,6 +259,11 @@ def parse_urdf(morph, surface):
                 ):
                     is_urdf_material = True
                     geom_surface = gs.surfaces.Default(color=geom_prop.material.color)
+                elif surface.texture is None and mesh_surface is not None:
+                    # The mesh visual carries the glTF material as vertex colors, which surface-based renderers
+                    # cannot read: hand them the surface parsed from the material itself.
+                    is_mesh_material = True
+                    geom_surface = mesh_surface
                 else:
                     geom_surface = surface
 
@@ -265,8 +275,8 @@ def parse_urdf(morph, surface):
                     metadata=metadata,
                 )
 
-                # Material color defined in URDF are not considered as visual overwrite
-                if is_urdf_material:
+                # Material color defined in URDF or in the mesh file are not considered as visual overwrite
+                if is_urdf_material or is_mesh_material:
                     mesh.metadata["is_visual_overwritten"] = False
 
                 geom_meshes.append(mesh)
