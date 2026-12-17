@@ -82,13 +82,21 @@ def get_glb_data_from_accessor(glb, accessor_index):
     return array.reshape((count, *type_to_count[data_type][1]))
 
 
-def get_glb_image(glb, image_index, image_type=None):
-    if image_index is not None:
-        image = Image.open(uri_to_PIL(glb.images[image_index].uri))
-        if image_type is not None:
-            image = image.convert(image_type)
-        return np.array(image)
-    return None
+def get_glb_image(glb, texture, image_type=None):
+    """Decode the image of a glTF texture, or return None if it has none.
+
+    WebP-compressed textures (EXT_texture_webp extension) leave the core `source` field unset and reference their image
+    through the extension instead.
+    """
+    image_index = texture.source
+    if image_index is None:
+        image_index = texture.extensions.get("EXT_texture_webp", {}).get("source")
+    if image_index is None:
+        return None
+    image = Image.open(uri_to_PIL(glb.images[image_index].uri))
+    if image_type is not None:
+        image = image.convert(image_type)
+    return np.array(image)
 
 
 def parse_glb_material(glb, material_index, surface):
@@ -113,7 +121,7 @@ def parse_glb_material(glb, material_index, surface):
         texture = glb.textures[material.normalTexture.index]
         if material.normalTexture.texCoord is not None:
             uvs_used = material.normalTexture.texCoord
-        normal_image = get_glb_image(glb, texture.source)
+        normal_image = get_glb_image(glb, texture)
         if normal_image is not None:
             normal_texture = mu.create_texture(normal_image, None, "linear")
 
@@ -122,7 +130,7 @@ def parse_glb_material(glb, material_index, surface):
         texture = glb.textures[material.occlusionTexture.index]
         if material.occlusionTexture.texCoord is not None:
             uvs_used = material.occlusionTexture.texCoord
-        occlusion_image = get_glb_image(glb, texture.source)
+        occlusion_image = get_glb_image(glb, texture)
         if occlusion_image is not None:
             occlusion_texture = mu.create_texture(occlusion_image, None, "linear")
 
@@ -141,7 +149,7 @@ def parse_glb_material(glb, material_index, surface):
             if pbr_texture.metallicRoughnessTexture.texCoord is not None:
                 uvs_used = pbr_texture.metallicRoughnessTexture.texCoord
 
-            combined_image = get_glb_image(glb, texture.source)
+            combined_image = get_glb_image(glb, texture)
             if combined_image is not None:
                 if combined_image.ndim == 2:
                     roughness_image = combined_image
@@ -172,7 +180,7 @@ def parse_glb_material(glb, material_index, surface):
                     f"Mesh file `{glb.path}` uses 'KHR_texture_basisu' extension for supercompression of texture "
                     "images, which is unsupported. Ignoring texture."
                 )
-            color_image = get_glb_image(glb, texture.source, "RGBA")
+            color_image = get_glb_image(glb, texture, "RGBA")
 
         # parse color
         color_factor = None
@@ -188,7 +196,7 @@ def parse_glb_material(glb, material_index, surface):
             texture = extension_material["diffuseTexture"]
             if texture.get("texCoord") is not None:
                 uvs_used = texture["texCoord"]
-            color_image = get_glb_image(glb, texture.get("index"), "RGBA")
+            color_image = get_glb_image(glb, glb.textures[texture["index"]], "RGBA")
 
         color_factor = None
         if "diffuseFactor" in extension_material:
@@ -221,7 +229,7 @@ def parse_glb_material(glb, material_index, surface):
             base_owns_uvs = color_texture is not None and not color_texture.is_black and color_texture.requires_uv
             if material.emissiveTexture.texCoord is not None and not base_owns_uvs:
                 uvs_used = material.emissiveTexture.texCoord
-            emissive_image = get_glb_image(glb, texture.source, "RGB")
+            emissive_image = get_glb_image(glb, texture, "RGB")
 
         emissive_factor = None
         if material.emissiveFactor is not None:
