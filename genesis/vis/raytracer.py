@@ -9,7 +9,7 @@ import genesis.utils.geom as gu
 import genesis.utils.mesh as mu
 import genesis.utils.misc as miscu
 import genesis.utils.particle as pu
-from genesis.engine.render_context import ParticlesPhysics, StaticMeshBatch
+from genesis.engine.render_context import ParticlesPhysics, Points, StaticMeshBatch
 from genesis.utils.misc import BuildableMixin
 
 try:
@@ -143,6 +143,7 @@ class Raytracer(BuildableMixin):
         self.clamp_normal = options.normal_diff_clamp
 
         self.rendered_envs_idx = vis_options.rendered_envs_idx
+        self.particle_size_scale = vis_options.particle_size_scale
 
         self._scene = None
         self._shapes = dict()
@@ -513,6 +514,22 @@ class Raytracer(BuildableMixin):
         )
         self.add_particles(f"{name}_foams", batch_index)
 
+    def _update_foams(self, name: str, batch_index: int, particles: Points) -> None:
+        """Update the foam the particles of a shape generate in a rendered environment, if they generate any."""
+        foams_generator = self._foams_generator.get(f"{name}_{batch_index}")
+        if foams_generator is None:
+            return
+        # The particles hold rows for environments of their own (those of the solver for a skinned mesh)
+        i_p = particles.envs.index(batch_index)
+        is_active = miscu.tensor_to_array(particles.is_active[i_p], dtype=np.bool_)
+        foam_particles = foams_generator.generate(
+            miscu.tensor_to_array(particles.pos[i_p])[is_active],
+            miscu.tensor_to_array(particles.vel[i_p])[is_active],
+        )
+        foam_radius = particles.radius * self.shape_foamgens[name]["radius_scale"]
+        foam_particles = foam_particles + self.scene.envs_offset[batch_index]
+        self.update_particles(f"{name}_foams", foam_particles, foam_radius, batch_index)
+
     def add_camera(self, camera):
         camera_name = str(camera.uid)
         if camera.model == "fisheye":
@@ -596,11 +613,26 @@ class Raytracer(BuildableMixin):
                 for i_m, geometry in enumerate(shape.geometries):
                     self.update_rigid_batch(str(geometry.seg_keys.geom), poses_T[:, i_m])
                 continue
-            # A dynamic mesh is a shape per rendered environment showing it, which the skinned mesh of a body and the
-            # surface reconstructed once it tears there share.
             name = str(shape.seg_keys.geom)
             if name not in self.shape_surfaces:
                 self.add_surface(name, shape.surface)
+            if isinstance(shape, Points):
+                # The particles of an entity drawn as spheres (see ``Surface.vis_mode``) are a shape per rendered
+                # environment, sized at the scale of the visualization options, the inactive particles left out.
+                poss = miscu.tensor_to_array(shape.pos[rows])
+                radius = shape.radius * self.particle_size_scale
+                is_active = np.ones(poss.shape[:2], dtype=np.bool_)
+                if shape.is_active is not None:
+                    is_active = miscu.tensor_to_array(shape.is_active[rows], dtype=np.bool_)
+                for (_, i_b), pos, is_shown in zip(rows_env, poss, is_active):
+                    if f"{name}_{i_b}" not in self._shapes:
+                        self.add_particles(name, i_b)
+                        self._add_foams(name, i_b, shape.radius, shape.physics)
+                    self.update_particles(name, pos[is_shown] + self.scene.envs_offset[i_b], radius, i_b)
+                    self._update_foams(name, i_b, shape)
+                continue
+            # A dynamic mesh is a shape per rendered environment showing it, which the skinned mesh of a body and the
+            # surface reconstructed once it tears there share.
             # The vertices a mesh shares are gathered as they are uploaded (see 'DynamicMesh.verts_idx')
             verts = miscu.tensor_to_array(shape.verts[rows])
             if shape.verts_idx is not None:
@@ -621,18 +653,8 @@ class Raytracer(BuildableMixin):
                 vverts = vverts + self.scene.envs_offset[i_b]
                 normals = trimesh.Trimesh(vertices=vverts, faces=faces, process=False).vertex_normals
                 self.update_deformable(name, vverts, faces, normals, uvs, i_b)
-                foams_generator = self._foams_generator.get(f"{name}_{i_b}")
-                if foams_generator is not None:
-                    # The particles hold rows for environments of their own (those of the solver for a skinned mesh)
-                    i_p = particles.envs.index(i_b)
-                    is_active = miscu.tensor_to_array(particles.is_active[i_p], dtype=np.bool_)
-                    foam_particles = foams_generator.generate(
-                        miscu.tensor_to_array(particles.pos[i_p])[is_active],
-                        miscu.tensor_to_array(particles.vel[i_p])[is_active],
-                    )
-                    foam_radius = particles.radius * self.shape_foamgens[name]["radius_scale"]
-                    foam_particles = foam_particles + self.scene.envs_offset[i_b]
-                    self.update_particles(f"{name}_foams", foam_particles, foam_radius, i_b)
+                if particles is not None:
+                    self._update_foams(name, i_b, particles)
 
         # Flush the update buffer.
         self._scene.update_scene(time=self._t)
