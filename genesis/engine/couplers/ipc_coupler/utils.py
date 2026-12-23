@@ -44,12 +44,10 @@ def find_target_link_for_fixed_merge(link):
     Walks up the kinematic tree, skipping links connected via FIXED joints, until finding a link with a non-FIXED joint
     or the root.
 
-    This is similar to _merge_target_id in mjcf.py.
-
     Returns
     -------
-    int
-        The target link index to merge into
+    RigidLink
+        The target link to merge into
     """
     entity = link.entity
 
@@ -89,13 +87,13 @@ def compute_link_to_link_transform(from_link, to_link):
     while link is not to_link:
         if link.parent_idx < 0:
             gs.raise_exception(f"Cannot compute transform from link {from_link} to {to_link}")
-        pos, quat = gu.transform_pos_quat_by_trans_quat(pos, quat, link.pos, link.quat)
+        pos, quat = gu.transform_pos_quat_by_trans_quat(pos, quat, link.desc.pos, link.desc.quat)
         link = entity.links[link.parent_idx - entity.link_start]
 
     return pos, quat
 
 
-def build_ipc_scene_config(options, sim_options):
+def build_ipc_scene_config(options, sim_options, dt):
     """
     Build IPC Scene config dict from IPCCouplerOptions and SimOptions.
 
@@ -104,7 +102,9 @@ def build_ipc_scene_config(options, sim_options):
     options : IPCCouplerOptions
         The coupler options
     sim_options : SimOptions
-        The simulation options (provides dt, gravity, requires_grad)
+        The simulation options (provides gravity, requires_grad)
+    dt : float
+        The interval a single advance of the IPC world covers, which is the substep the coupler is called at.
 
     Returns
     -------
@@ -113,8 +113,7 @@ def build_ipc_scene_config(options, sim_options):
     """
     config = Scene.default_config()
 
-    # Basic simulation parameters (derived from SimOptions)
-    config["dt"] = sim_options.dt
+    config["dt"] = dt
     gravity = sim_options.gravity
     config["gravity"] = [[float(e)] for e in gravity]
 
@@ -162,7 +161,7 @@ def _set_if_not_none(config, keys, value):
     """Set a nested config value only if it's not None."""
     if value is None:
         return
-    # Cast to native Python types — UIPC pybind11 rejects numpy scalars and Python bool.
+    # Cast to native Python types, as UIPC pybind11 rejects numpy scalars and Python bool.
     # bool check must come before int since bool is a subclass of int.
     if isinstance(value, (bool, np.bool_)):
         value = int(value)
@@ -180,9 +179,8 @@ def read_ipc_geometry_metadata(geo):
     """
     Read solver_type, env_idx, and entity/link index from IPC geometry metadata.
 
-    Returns (solver_type, env_idx, idx) where idx is entity_idx for fem/cloth
-    or link_idx for rigid. Returns None if the geometry has no solver_type
-    metadata (i.e. not a Genesis-created geometry).
+    Returns (solver_type, env_idx, owner_idx) where owner_idx is entity_idx for fem/cloth or link_idx for rigid. Returns
+    None if the geometry has no solver_type metadata (i.e. not a Genesis-created geometry).
     """
     meta_attrs = geo.meta()
     solver_type_attr = meta_attrs.find("solver_type")
@@ -194,13 +192,13 @@ def read_ipc_geometry_metadata(geo):
     (env_idx,) = map(int, meta_attrs.find("env_idx").view())
 
     if solver_type == "rigid":
-        (idx,) = map(int, meta_attrs.find("link_idx").view())
+        (owner_idx,) = map(int, meta_attrs.find("link_idx").view())
     elif solver_type in ("fem", "cloth"):
-        (idx,) = map(int, meta_attrs.find("entity_idx").view())
+        (owner_idx,) = map(int, meta_attrs.find("entity_idx").view())
     else:
         gs.raise_exception(f"Unknown IPC geometry solver_type: {solver_type!r}")
 
-    return (solver_type, env_idx, idx)
+    return (solver_type, env_idx, owner_idx)
 
 
 @nb.jit(nopython=True, cache=True)

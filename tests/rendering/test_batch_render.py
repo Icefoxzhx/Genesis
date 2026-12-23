@@ -2,7 +2,7 @@ import pytest
 
 import genesis as gs
 
-from ..utils import rgb_array_to_png_bytes
+from ..utils.assertions import rgb_array_to_png_bytes
 from .conftest import RENDERER_TYPE
 
 
@@ -29,8 +29,15 @@ def _batch_render_scene(
         if use_batch_texture
         else None
     )
-    scene.add_entity(gs.morphs.Plane(), surface=surface)
-    scene.add_entity(gs.morphs.MJCF(file="xml/franka_emika_panda/panda.xml"))
+    scene.add_entity(
+        morph=gs.morphs.Plane(),
+        surface=surface,
+    )
+    scene.add_entity(
+        gs.morphs.MJCF(
+            file="xml/franka_emika_panda/panda.xml",
+        ),
+    )
 
     # cameras
     cam = scene.add_camera(

@@ -1,5 +1,7 @@
+import importlib.metadata
 import io
 import os
+import sys
 from contextlib import nullcontext
 
 import numpy as np
@@ -8,21 +10,22 @@ import pytest
 import trimesh
 from PIL import Image
 
+import coacd
+
 import genesis as gs
 import genesis.utils.geom as gu
 import genesis.utils.gltf as gltf_utils
 import genesis.utils.mesh as mu
+from genesis.engine.render_context import DynamicMesh
+from genesis.utils.mesh import MjcfAsset, PrimitiveAsset
 
-from ..utils import assert_allclose, assert_equal, get_hf_dataset
+from ..utils.assertions import assert_allclose, assert_equal
+from ..utils.assets import get_hf_dataset
 from .conftest import (
-    check_gs_meshes,
-    check_gs_surfaces,
     check_gs_textures,
     check_gs_tm_meshes,
     check_gs_tm_textures,
-    extract_mesh,
 )
-
 
 # ==================== Scale Tests ====================
 
@@ -86,14 +89,14 @@ def test_morph_scale(scale, mesh_file, mesh_urdf):
         vgeom_orig = obj_orig.vgeoms[i_vg]
         mesh_orig = vgeom_orig.vmesh.trimesh.copy()
         w_pos_orig, w_quat_orig = gu.transform_pos_quat_by_trans_quat(
-            vgeom_orig.init_pos, vgeom_orig.init_quat, obj_orig.base_link.pos, obj_orig.base_link.quat
+            vgeom_orig.init_pos, vgeom_orig.init_quat, obj_orig.base_link.desc.pos, obj_orig.base_link.desc.quat
         )
         mesh_orig.apply_transform(gu.trans_quat_to_T(w_pos_orig, w_quat_orig))
 
         vgeom_scaled = obj_scaled.vgeoms[i_vg]
         mesh_scaled = vgeom_scaled.vmesh.trimesh.copy()
         w_pos_scaled, w_quat_scaled = gu.transform_pos_quat_by_trans_quat(
-            vgeom_scaled.init_pos, vgeom_scaled.init_quat, obj_scaled.base_link.pos, obj_scaled.base_link.quat
+            vgeom_scaled.init_pos, vgeom_scaled.init_quat, obj_scaled.base_link.desc.pos, obj_scaled.base_link.desc.quat
         )
         mesh_scaled.apply_transform(gu.trans_quat_to_T(w_pos_scaled, w_quat_scaled))
         assert_allclose(mesh_orig.vertices, mesh_scaled.vertices, tol=gs.EPS)
@@ -102,7 +105,10 @@ def test_morph_scale(scale, mesh_file, mesh_urdf):
             vgeom_robot = robot_scaled.vgeoms[i_vg]
             mesh_robot_scaled = vgeom_robot.vmesh.trimesh.copy()
             w_pos_robot, w_quat_robot = gu.transform_pos_quat_by_trans_quat(
-                vgeom_robot.init_pos, vgeom_robot.init_quat, robot_scaled.base_link.pos, robot_scaled.base_link.quat
+                vgeom_robot.init_pos,
+                vgeom_robot.init_quat,
+                robot_scaled.base_link.desc.pos,
+                robot_scaled.base_link.desc.quat,
             )
             mesh_robot_scaled.apply_transform(gu.trans_quat_to_T(w_pos_robot, w_quat_robot))
             assert_allclose(mesh_robot_scaled.vertices, mesh_scaled.vertices, tol=gs.EPS)
@@ -141,6 +147,7 @@ def test_urdf_scale(mesh_urdf, show_viewer):
 # ==================== Y-Up Coordinate Tests ====================
 
 
+@pytest.mark.slow  # ~200s
 @pytest.mark.required
 def test_mesh_yup(show_viewer):
     scene = gs.Scene(show_viewer=show_viewer)
@@ -148,7 +155,7 @@ def test_mesh_yup(show_viewer):
     asset_path = get_hf_dataset(pattern="yup_zup_coverage/*")
 
     glb_y = scene.add_entity(
-        morph=gs.morphs.Mesh(
+        gs.morphs.Mesh(
             file=f"{asset_path}/yup_zup_coverage/cannon_y.glb",
             convexify=False,
             fixed=True,
@@ -156,7 +163,7 @@ def test_mesh_yup(show_viewer):
         ),
     )
     glb_z = scene.add_entity(
-        morph=gs.morphs.Mesh(
+        gs.morphs.Mesh(
             file=f"{asset_path}/yup_zup_coverage/cannon_z.glb",
             convexify=False,
             fixed=True,
@@ -164,7 +171,7 @@ def test_mesh_yup(show_viewer):
         ),
     )
     stl_y = scene.add_entity(
-        morph=gs.morphs.Mesh(
+        gs.morphs.Mesh(
             file=f"{asset_path}/yup_zup_coverage/cannon_y_-z.stl",
             convexify=False,
             fixed=True,
@@ -172,14 +179,14 @@ def test_mesh_yup(show_viewer):
         ),
     )
     stl_z = scene.add_entity(
-        morph=gs.morphs.Mesh(
+        gs.morphs.Mesh(
             file=f"{asset_path}/yup_zup_coverage/cannon_z_y.stl",
             convexify=False,
             fixed=True,
         ),
     )
     obj_y = scene.add_entity(
-        morph=gs.morphs.Mesh(
+        gs.morphs.Mesh(
             file=f"{asset_path}/yup_zup_coverage/cannon_y_-z.obj",
             convexify=False,
             fixed=True,
@@ -187,7 +194,7 @@ def test_mesh_yup(show_viewer):
         ),
     )
     obj_z = scene.add_entity(
-        morph=gs.morphs.Mesh(
+        gs.morphs.Mesh(
             file=f"{asset_path}/yup_zup_coverage/cannon_z_y.obj",
             convexify=False,
             fixed=True,
@@ -210,12 +217,12 @@ def test_mesh_yup(show_viewer):
         for vgeom in entity.vgeoms:
             tmesh = vgeom.vmesh.trimesh.copy()
             w_pos, w_quat = gu.transform_pos_quat_by_trans_quat(
-                vgeom.init_pos, vgeom.init_quat, vgeom.link.pos, vgeom.link.quat
+                vgeom.init_pos, vgeom.init_quat, vgeom.link.desc.pos, vgeom.link.desc.quat
             )
             tmesh.apply_transform(gu.trans_quat_to_T(w_pos, w_quat))
             tmeshes.append(tmesh)
         combined = trimesh.util.concatenate(tmeshes)
-        assert_allclose(combined.center_mass, (-0.012, -0.142, 0.397), tol=0.002)
+        assert_allclose(combined.centroid, (-0.0138, -0.1968, 0.3812), tol=2e-3)
         bounding_boxes.append(combined.bounding_box.bounds)
     # FIXME: The STL files are actually different from the glTF...
     # assert_allclose(np.diff(bounding_boxes, axis=0), 0.0, tol=0.001)
@@ -243,18 +250,24 @@ def test_urdf_yup(file_meshes_are_zup, mesh_urdf, show_viewer):
     tmeshes = []
     for vgeom in robot.vgeoms:
         tmesh = vgeom.vmesh.trimesh.copy()
-        tmesh.apply_transform(gu.trans_quat_to_T(vgeom.link.pos, vgeom.link.quat))
+        tmesh.apply_transform(gu.trans_quat_to_T(vgeom.link.desc.pos, vgeom.link.desc.quat))
         tmeshes.append(tmesh)
     combined = trimesh.util.concatenate(tmeshes)
-    assert_allclose(combined.center_mass, (-0.012, -0.142, 0.397), tol=0.002)
+    assert_allclose(combined.centroid, (-0.0138, -0.1968, 0.3812), tol=2e-3)
 
 
 # ==================== Geometry Parsing Tests ====================
 
 
 @pytest.mark.required
-@pytest.mark.parametrize("mesh_file", ["1707/base_link.stl"])
-def test_urdf_mesh_processing(mesh_path, mesh_urdf, show_viewer):
+@pytest.mark.parametrize(
+    "mesh_file, color",
+    [
+        ("1707/base_link.stl", (255, 255, 255, 255)),
+        ("allegro_hand/meshes/visual/link_3.0.obj", (1, 1, 1, 255)),
+    ],
+)
+def test_urdf_mesh_processing(mesh_path, mesh_urdf, color, show_viewer):
     scene = gs.Scene(
         show_viewer=show_viewer,
         show_FPS=False,
@@ -281,27 +294,60 @@ def test_urdf_mesh_processing(mesh_path, mesh_urdf, show_viewer):
     tmesh = trimesh.Trimesh(vertices=tmesh_obj_vis.vertices, faces=tmesh_obj_vis.faces, process=True)
     assert len(tmesh.vertices) != len(tmesh_obj_vis.vertices)
 
+    # An OBJ takes its color from its material library, reached through a symlink of the Hugging Face cache, and an STL
+    # takes the default color
+    for vgeom in (obj.vgeoms[0], robot.vgeoms[0]):
+        assert_equal(vgeom.vmesh.trimesh.visual.vertex_colors, color)
+
 
 @pytest.mark.required
 @pytest.mark.parametrize("precision", ["32"])
-@pytest.mark.parametrize("glb_file", ["glb/combined_srt.glb", "glb/combined_transform.glb"])
-def test_glb_parse_geometry(glb_file, tol):
-    asset_path = get_hf_dataset(pattern=glb_file)
-    glb_file = os.path.join(asset_path, glb_file)
+@pytest.mark.parametrize(
+    "glb_file",
+    [
+        "glb/combined_srt.glb",
+        "glb/combined_transform.glb",
+        "normal_accessor_zero_glb",
+        "texcoord_0_accessor_zero_glb",
+        "texcoord_1_accessor_zero_glb",
+        "triangle_strip_nodes_glb",
+        "non_uniform_node_scale_glb",
+    ],
+)
+def test_glb_parse_geometry(request, glb_file, tol):
+    # An asset-relative path resolves through the dataset. A bare name is the fixture generating the file.
+    if "/" in glb_file:
+        glb_path = os.path.join(get_hf_dataset(pattern=glb_file), glb_file)
+    else:
+        glb_path = request.getfixturevalue(glb_file)
     gs_meshes = gltf_utils.parse_mesh_glb(
-        glb_file,
+        glb_path,
         group_by_material=False,
         scale=None,
         is_mesh_zup=True,
         surface=gs.surfaces.Default(),
     )
 
-    tm_scene = trimesh.load(glb_file, process=False)
+    tm_scene = trimesh.load(glb_path, process=False)
+    # A mesh whose primitives all declare NORMAL carries authored normals, which map through the inverse transpose
+    # of the node transform's linear part. 'apply_transform' maps the normals it holds through the linear part
+    # itself, so the authored ones are mapped here and written back over its result. A mesh declaring none leaves
+    # its normals to be derived from the geometry, which both parsers do once the node transform is applied.
+    glb = pygltflib.GLTF2().load(glb_path)
+    authored_normals_names = {
+        mesh.name for mesh in glb.meshes if all(prim.attributes.NORMAL is not None for prim in mesh.primitives)
+    }
     tm_meshes = {}
     for node_name in tm_scene.graph.nodes_geometry:
         transform, geometry_name = tm_scene.graph[node_name]
         ts_mesh = tm_scene.geometry[geometry_name].copy(include_cache=True)
+        normals = None
+        if geometry_name in authored_normals_names:
+            normals = ts_mesh.vertex_normals @ np.linalg.inv(transform[:3, :3])
+            normals /= np.linalg.norm(normals, axis=1, keepdims=True)
         ts_mesh = ts_mesh.apply_transform(transform)
+        if normals is not None:
+            ts_mesh.vertex_normals = normals
         tm_meshes[geometry_name] = ts_mesh
     assert len(tm_meshes) == len(gs_meshes)
 
@@ -333,6 +379,42 @@ def test_glb_draco_missing_normals_texcoord(glb_file):
         assert verts.shape[1] == 3, "Vertices should be 3D"
         assert faces.shape[0] > 0, "Mesh has no faces"
         assert faces.shape[1] == 3, "Faces should be triangles"
+
+
+@pytest.mark.required
+def test_glb_material_variants(material_variants_glb):
+    gs_meshes = gltf_utils.parse_mesh_glb(
+        material_variants_glb,
+        group_by_material=True,
+        scale=None,
+        is_mesh_zup=True,
+        surface=gs.surfaces.Default(),
+    )
+    assert len(gs_meshes) == 6
+
+    # Material 0 reads the float set 0 and material 1 the normalized set 1, so every mesh carries the authored UVs,
+    # with V flipped to the image-space convention
+    expected_uvs = np.array([[0.125, 0.75], [0.375, 0.5], [0.625, 0.25]], dtype=np.float32)
+    for gs_mesh in gs_meshes:
+        assert_allclose(gs_mesh.trimesh.visual.uv, expected_uvs, tol=1.0 / np.iinfo(np.uint16).max)
+
+    # A masked material splits the alpha ramp at its cutoff, taken after the alpha factor: 0.6 of full opacity is
+    # 153, between the third and the fourth texel, and a factor of 0.6 leaves only the last texel at 0.5 or above.
+    # A blended material keeps the ramp and an opaque one discards it.
+    expected_opacities = {
+        "masked": [0, 0, 0, 255, 255],
+        "masked_factor": [0, 0, 0, 0, 255],
+        "blended": [0, 64, 128, 192, 255],
+        "opaque": [255, 255, 255, 255, 255],
+    }
+    opacities = {
+        gs_mesh.metadata["name"]: gs_mesh.surface.opacity_texture.image_array[0]
+        for gs_mesh in gs_meshes
+        if gs_mesh.metadata["name"] in expected_opacities
+    }
+    assert opacities.keys() == expected_opacities.keys()
+    for material_name, expected in expected_opacities.items():
+        assert_equal(opacities[material_name], expected, err_msg=material_name)
 
 
 # ==================== Material/Texture Parsing Tests ====================
@@ -415,7 +497,7 @@ def test_glb_parse_material(glb_file):
 
 
 @pytest.mark.required
-def test_glb_shared_texture_not_duplicated(tmp_path):
+def test_glb_shared_texture_deduplication(tmp_path):
     from genesis.vis.batch_renderer import GenesisGeomRetriever
 
     n_submeshes = 16
@@ -439,52 +521,59 @@ def test_glb_shared_texture_not_duplicated(tmp_path):
     for i in range(n_submeshes):
         transform = np.eye(4)
         transform[:3, 3] = (2.0 * i, 0.0, 0.0)
-        tm_scene.add_geometry(mesh, node_name=f"instance_{i:02d}", geom_name="shared_mesh", transform=transform)
+        tm_scene.add_geometry(
+            mesh,
+            node_name=f"instance_{i:02d}",
+            geom_name="shared_mesh",
+            transform=transform,
+        )
     glb_path = tmp_path / "shared_texture.glb"
     tm_scene.export(glb_path)
 
     scene = gs.Scene(show_viewer=False)
-    entity = scene.add_entity(
-        gs.morphs.Mesh(
-            file=str(glb_path),
-            collision=False,
-            fixed=True,
-            file_meshes_are_zup=False,
-        ),
-    )
+    entities = [
+        scene.add_entity(
+            gs.morphs.Mesh(
+                file=str(glb_path),
+                pos=(0.0, 2.0 * i, 0.0),
+                collision=False,
+                fixed=True,
+                file_meshes_are_zup=False,
+            ),
+        )
+        for i in range(2)
+    ]
 
     # Submeshes are kept separate (group_by_material defaults to False to preserve baked convex decompositions), but
-    # they share one Surface whose resolved RGBA texture is memoized, so a single image array backs all of them rather
-    # than one full-resolution copy per submesh.
-    vgeoms = entity.vgeoms
-    assert len(vgeoms) == n_submeshes
-    assert len({id(geom.surface) for geom in vgeoms}) == 1
-    # Hold every array alive before counting so that ids cannot be recycled by the garbage collector.
-    rgba_arrays = [geom.surface.get_rgba().image_array for geom in vgeoms]
-    assert len({id(array) for array in rgba_arrays}) == 1
+    # they share one Surface whose resolved RGBA texture is memoized on its content, so a single image array backs all
+    # of them, and those of every other entity loaded from the file, rather than one full-resolution copy per submesh.
+    for entity in entities:
+        assert len(entity.vgeoms) == n_submeshes
+        assert len({id(geom.surface) for geom in entity.vgeoms}) == 1
+    rgba_arrays = [geom.surface.get_rgba().image_array for entity in entities for geom in entity.vgeoms]
+    assert all([array is rgba_arrays[0] for array in rgba_arrays])
 
     scene.build()
-    retriever = GenesisGeomRetriever(scene.sim.rigid_solver, seg_level="entity")
+    retriever = GenesisGeomRetriever(scene.rigid_solver, seg_level="entity")
     retriever.build()
     static_args = retriever.retrieve_rigid_meshes_static()
     assert len(static_args["tex_widths"]) == 1
 
 
 @pytest.mark.required
-def test_glb_uv_set_and_unlit_albedo_resolution(emissive_material_variants_glb):
+def test_glb_uv_set_and_unlit_albedo(material_variants_glb):
     # A single UV set is baked per mesh, following whichever texture actually samples it, and unlit imagery must not be
     # hidden by the white base that a missing color installs. parse_glb_material returns the chosen texCoord and surface.
-    glb = pygltflib.GLTF2().load(emissive_material_variants_glb)
-    glb.convert_images(pygltflib.ImageFormat.DATAURI)
+    glb = pygltflib.GLTF2().load(material_variants_glb)
 
     # A base-color atlas owns the UV set; an emissive on a different texCoord does not replace it.
-    _, base_atlas_uvs, _ = gltf_utils.parse_glb_material(glb, 0, gs.surfaces.Default())
+    _, base_atlas_uvs, _, _ = gltf_utils.parse_glb_material(glb, 0, gs.surfaces.Default())
     assert base_atlas_uvs == 0
     # A flat base color needs no UVs, so the emissive atlas' texCoord is baked instead of the unused base one.
-    _, factor_base_uvs, _ = gltf_utils.parse_glb_material(glb, 1, gs.surfaces.Default())
+    _, factor_base_uvs, _, _ = gltf_utils.parse_glb_material(glb, 1, gs.surfaces.Default())
     assert factor_base_uvs == 1
     # An unlit material renders its imagery (mapped to emissive) as the albedo, not the default white base.
-    unlit_surface, _, _ = gltf_utils.parse_glb_material(glb, 2, gs.surfaces.Default())
+    unlit_surface, _, _, _ = gltf_utils.parse_glb_material(glb, 2, gs.surfaces.Default())
     assert_equal(
         unlit_surface.get_rgba().image_array[..., :3], np.broadcast_to(np.array([220, 30, 30], np.uint8), (8, 8, 3))
     )
@@ -637,7 +726,7 @@ def test_float_texture_conversion(show_viewer, n_channels, float_type):
         show_FPS=False,
     )
     entity = scene.add_entity(
-        morph=gs.morphs.MeshSet(
+        gs.morphs.MeshSet(
             files=(mesh,),
         ),
     )
@@ -666,8 +755,11 @@ def test_2_channels_luminance_alpha_textures(show_viewer):
 
 
 @pytest.mark.required
-def test_plane_texture_path_preservation(show_viewer):
-    scene = gs.Scene(show_viewer=show_viewer, show_FPS=False)
+def test_plane_texture_path_metadata(show_viewer):
+    scene = gs.Scene(
+        show_viewer=show_viewer,
+        show_FPS=False,
+    )
     plane = scene.add_entity(gs.morphs.Plane())
 
     # The texture path should be stored in metadata
@@ -683,7 +775,9 @@ def test_mjcf_parse_material(material_mjcf, tol):
             scale=1.0,
             convexify=False,
         ),
-        material=gs.materials.Rigid(rho=1000.0),
+        material=gs.materials.Rigid(
+            rho=1000.0,
+        ),
     )
     scene.build()
 
@@ -759,12 +853,13 @@ def test_mjcf_2d_texture_mapping(textured_mjcf):
         "plane_infinite",
         "ellipsoid_uniform",
         "box_uniform",
+        "box_uniform_collision",
     )
     EXPECTED_EXPLICIT_UVS = ((0.125, 0.25), (0.5, 0.875), (0.625, 0.75), (0.75, 0.25))
 
     scene = gs.Scene()
     entity = scene.add_entity(
-        morph=gs.morphs.MJCF(
+        gs.morphs.MJCF(
             file=textured_mjcf,
             scale=SCALE,
         ),
@@ -799,6 +894,10 @@ def test_mjcf_2d_texture_mapping(textured_mjcf):
     expected_spatial_uvs = np.column_stack((spatial_xy[:, 0] - 0.5, -1.25 * spatial_xy[:, 1] - 0.5))
     assert_allclose(spatial_uvs, expected_spatial_uvs, tol=gs.EPS)
 
+    collision_texture = vgeoms["box_uniform_collision"].vmesh.surface.diffuse_texture
+    assert isinstance(collision_texture, gs.textures.ImageTexture)
+    assert_equal(collision_texture.image_array, vgeoms["box_uniform"].vmesh.surface.diffuse_texture.image_array)
+
     fitted_uniform = vgeoms["box_fitted"]
     fitted_uniform_xy = fitted_uniform.init_vverts[:, :2] / np.multiply(SCALE, (1.0, 2.0))
     expected_fitted_uniform_uvs = np.column_stack(
@@ -809,107 +908,227 @@ def test_mjcf_2d_texture_mapping(textured_mjcf):
     explicit_uvs = [np.unique(vgeoms["mesh_explicit_a"].uvs, axis=0), np.unique(vgeoms["mesh_explicit_b"].uvs, axis=0)]
     assert_allclose(explicit_uvs, EXPECTED_EXPLICIT_UVS, tol=gs.EPS)
 
+    rgba_arrays = [vgeom.vmesh.surface.get_rgba().image_array for vgeom in vgeoms.values()]
+    assert all([array is rgba_arrays[0] for array in rgba_arrays])
+    nodes_by_seg_keys = scene.visualizer.context.nodes_by_seg_keys
+    base_color_textures = [
+        nodes_by_seg_keys[vgeom.seg_keys][0].mesh.primitives[0].material.base_color_texture for vgeom in vgeoms.values()
+    ]
+    assert base_color_textures[0] is not None
+    assert all([texture is base_color_textures[0] for texture in base_color_textures])
+    with pytest.raises(ValueError, match="read-only"):
+        vgeoms["box_uniform"].vmesh.surface.diffuse_texture.image_array[0, 0] = 0
+
 
 # ==================== Surface Reconstruction Tests ====================
 
 
 @pytest.mark.required
-def test_splashsurf_surface_reconstruction(show_viewer):
+@pytest.mark.parametrize("recon_backend", ["splashsurf", "levelset"])
+def test_surface_reconstruction(recon_backend, show_viewer):
+    # The particle size differs from the one of MPM, so that each solver must reconstruct its liquid at its own size
     scene = gs.Scene(
+        sph_options=gs.options.SPHOptions(
+            particle_size=0.04,
+            vis=gs.options.ParticleVisOptions(
+                recon_backend=recon_backend,
+            ),
+        ),
+        pbd_options=gs.options.PBDOptions(
+            particle_size=0.04,
+            vis=gs.options.PBDVisOptions(
+                recon_backend=recon_backend,
+            ),
+        ),
         show_viewer=show_viewer,
     )
-    scene.add_entity(
-        material=gs.materials.SPH.Liquid(),
-        morph=gs.morphs.Box(
-            pos=(0.15, 0.15, 0.22),
-            size=(0.25, 0.25, 0.4),
-        ),
-        surface=gs.surfaces.Default(
-            color=(0.2, 0.6, 1.0, 1.0),
-            vis_mode="recon",
-        ),
-    )
+    # The liquids of both solvers are placed symmetrically with respect to the camera, so that they look the same
+    liquids = []
+    for material, pos_y in ((gs.materials.SPH.Liquid(), -0.2), (gs.materials.PBD.Liquid(), 0.2)):
+        liquids.append(
+            scene.add_entity(
+                material=material,
+                morph=gs.morphs.Box(
+                    size=(0.25, 0.25, 0.4),
+                    pos=(0.0, pos_y, 0.2),
+                ),
+                surface=gs.surfaces.Default(
+                    color=(0.2, 0.6, 1.0, 1.0),
+                ),
+            )
+        )
     cam = scene.add_camera(
-        pos=(1.3, 1.3, 0.8),
+        pos=(3.5, 0.0, 0.2),
         lookat=(0.0, 0.0, 0.2),
         GUI=show_viewer,
     )
     scene.build()
-    cam.render(rgb=True, depth=False, segmentation=False, colorize_seg=False, normal=False)
+
+    # Both liquids fill the same box, so their surfaces cover the same area of the image
+    _, _, seg, _ = cam.render(rgb=False, depth=False, segmentation=True, colorize_seg=False, normal=False)
+    seg_idx = {seg_key: idx for idx, seg_key in scene.segmentation_idx_dict.items()}
+    liquids_n_pixels = np.array([(seg == seg_idx[liquid.idx]).sum() for liquid in liquids])
+    assert (liquids_n_pixels > 0).all()
+    assert_allclose(liquids_n_pixels[1], liquids_n_pixels[0], rtol=0.15)
+
+    # The debug views draw the liquids as particles while in debug, the surfaces being reconstructed only while drawn
+    render_context = scene.sim.render_context
+    for debug in (True, False):
+        render_context.set_debug(debug)
+        liquids_surfaces = [shape for shape in render_context.get_shapes(debug=True) if isinstance(shape, DynamicMesh)]
+        assert len(liquids_surfaces) == (0 if debug else len(liquids))
+
+    # Particles that the boundary clamps onto one of its corners pile up there, and are left out of the surfaces
+    for liquid in liquids:
+        particles_pos = liquid.get_particles_pos()
+        particles_pos[:100] = -1000.0
+        liquid.set_particles_pos(particles_pos)
+    scene.step()
+    for shape in render_context.get_shapes(debug=False):
+        if isinstance(shape, DynamicMesh):
+            assert (shape.verts[..., :2] > -1.0).all()
 
 
 # ==================== Mesh Processing/Caching Tests ====================
 
 
-# FIXME: This test is taking too much time on some platform (~1200s)
-# @pytest.mark.required
-def test_convex_decompose_cache(monkeypatch):
-    # Check if the convex decomposition cache is correctly tracked regardless of the scale
+@pytest.mark.required
+def test_convex_decompose_cache(monkeypatch, tmp_path, asset_tmp_path):
+    # Counting the decompositions requires an on-disk cache that no earlier run has populated.
+    monkeypatch.setenv("GS_CACHE_FILE_PATH", str(tmp_path))
+    # A single decomposition must serve every mesh describing the same shape, whatever its placement: rescaled copies,
+    # and re-exports of the model whose coordinates differ only in their last significant digits.
+    n_coacd_runs = 0
+    real_run_coacd = coacd.run_coacd
 
-    # Monkeypatch the get_cvx_path function to track the cache path
-    seen_paths = []
-    real_get_cvx_path = mu.get_cvx_path
+    def counted_run_coacd(*args, **kwargs):
+        nonlocal n_coacd_runs
+        n_coacd_runs += 1
+        return real_run_coacd(*args, **kwargs)
 
-    def wrapped_get_cvx_path(verts, faces, opts):
-        path = real_get_cvx_path(verts, faces, opts)
-        seen_paths.append(path)
-        return path
+    monkeypatch.setattr(coacd, "run_coacd", counted_run_coacd)
 
-    monkeypatch.setattr(mu, "get_cvx_path", wrapped_get_cvx_path)
-
-    # Monkeypatch the convex_decompose function to track the convex decomposition result
-    seen_results = []
+    # Monkeypatch the convex_decompose function to track its inputs and the convex decomposition result
+    seen_args, seen_results = [], []
     real_convex_decompose = mu.convex_decompose
 
     def wrapped_convex_decompose(mesh, opts):
         result = real_convex_decompose(mesh, opts)
+        seen_args.append((mesh, opts))
         seen_results.append(result)
         return result
 
     monkeypatch.setattr(mu, "convex_decompose", wrapped_convex_decompose)
 
-    # First scene building to create the cache
-    scene = gs.Scene(
-        show_viewer=False,
-    )
-    first_scale = 2.0
-    scene.add_entity(
-        morph=gs.morphs.Mesh(
-            file="meshes/duck.obj",
-            scale=first_scale,
-            pos=(0, 0, 1.0),
-            quat=(0, 0, 0, 1),
-        ),
-    )
-    scene.build()
+    # Stretching the duck along one axis gives a shape the rest of the suite never builds, so the decomposition
+    # counted here cannot be one the in-process cache already holds. Perturbing by a fraction of the coordinate
+    # resolution of the file format then reproduces what re-exporting the model from an authoring tool does to it,
+    # while leaving the vertices welded exactly as the original ones are.
+    authored = trimesh.load_mesh(mu.get_asset_path("meshes/duck.obj"), force="mesh")
+    authored.vertices *= (1.0, 1.0, 1.37)
+    authored_path = str(asset_tmp_path / "duck_stretched.obj")
+    authored.export(authored_path)
+    reexported = authored.copy()
+    reexported.vertices += np.random.uniform(-1e-7, 1e-7, reexported.vertices.shape)
+    reexported_path = str(asset_tmp_path / "duck_stretched_reexported.obj")
+    reexported.export(reexported_path)
 
-    # Second scene building, duck with different scale, translation, and rotation
-    scene = gs.Scene(
-        show_viewer=False,
-    )
-    second_scale = 4.0
-    scene.add_entity(
-        morph=gs.morphs.Mesh(
-            file="meshes/duck.obj",
-            scale=second_scale,
-            pos=(1.0, 0, 1.0),
-            quat=(1, 0, 0, 0),
-        ),
-    )
-    scene.build()
+    SCALES = (2.0, 4.0, 8.0)
+    files = (authored_path, authored_path, reexported_path)
+    POSES = ((0.0, 0.0, 1.0), (1.0, 0.0, 1.0), (0.0, 1.0, 1.0))
+    QUATS = ((0.0, 0.0, 0.0, 1.0), (1.0, 0.0, 0.0, 0.0), (0.0, 1.0, 0.0, 0.0))
+    for file, scale, pos, quat in zip(files, SCALES, POSES, QUATS):
+        scene = gs.Scene(show_viewer=False)
+        scene.add_entity(
+            gs.morphs.Mesh(
+                file=file,
+                scale=scale,
+                pos=pos,
+                quat=quat,
+            ),
+        )
+        scene.build()
 
-    assert len(seen_paths) == 2
-    assert len(seen_results) == 2
+    assert n_coacd_runs == 1
+    assert len(seen_results) == len(SCALES)
 
-    # scaled mesh should have the same cache path as the original mesh
-    cached_path = seen_paths[0]
-    scaled_path = seen_paths[-1]
-    assert cached_path == scaled_path
-
-    # check if the scaled parts match the scaled version of the original parts
+    # check if the parts of every reused decomposition match the scaled version of the original parts
     cached_parts = seen_results[0]
-    scaled_parts = seen_results[-1]
-    assert len(scaled_parts) == len(cached_parts)
-    for scaled_part, cached_part in zip(scaled_parts, cached_parts):
-        assert_allclose(scaled_part.vertices, cached_part.vertices * (second_scale / first_scale), rtol=1e-6)
-        assert_equal(scaled_part.faces, cached_part.faces)
+    for scale, parts in zip(SCALES[1:], seen_results[1:]):
+        assert len(parts) == len(cached_parts)
+        for part, cached_part in zip(parts, cached_parts):
+            assert_allclose(part.vertices, cached_part.vertices * (scale / SCALES[0]), rtol=1e-6)
+            assert_equal(part.faces, cached_part.faces)
+            # Native code reading a cached array, such as the IPC backend, requires the alignment of any NumPy array.
+            assert part.vertices.ctypes.data % 16 == 0 and part.faces.ctypes.data % 16 == 0
+
+    # A decomposition computed by another coacd release is never reused.
+    real_version = importlib.metadata.version
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: "0.0.0" if name == "coacd" else real_version(name))
+    real_convex_decompose(*seen_args[0])
+    assert n_coacd_runs == 2
+
+    # An entry loads in an environment lacking the ray helper of the one that wrote it, as when the writer has embreex.
+    monkeypatch.setitem(sys.modules, "trimesh.ray.ray_triangle", None)
+    real_convex_decompose(*seen_args[0])
+    assert n_coacd_runs == 2
+
+
+@pytest.mark.required
+@pytest.mark.parametrize("mesh_file", ["urdf/../meshes/axis.obj"])
+def test_geom_provenance(two_tori_mjcfs, mesh_urdf, asset_tmp_path):
+    scene = gs.Scene()
+    tori = [
+        scene.add_entity(
+            gs.morphs.MJCF(
+                file=mjcf,
+            ),
+        )
+        for mjcf in two_tori_mjcfs
+    ]
+    axis = scene.add_entity(
+        gs.morphs.URDF(
+            file=mesh_urdf,
+        ),
+    )
+    scene.build()
+
+    axis_path = os.path.join(gs.utils.get_assets_dir(), "meshes", "axis.obj")
+    assert {vgeom.asset.file for vgeom in axis.vgeoms} == {axis_path}
+
+    cap = PrimitiveAsset(gs.GEOM_TYPE.BOX, (0.04, 0.04, 0.04))
+    for entity, mjcf, suffix in zip(tori, two_tori_mjcfs, ("a", "b", "c")):
+        torus_path = str(asset_tmp_path / f"torus_{suffix}.obj")
+        torus_a, torus_b = ((torus_path, mesh_name) for mesh_name in ("torus_a", "torus_b"))
+        tet = (mjcf, "tet") if os.path.isfile(mjcf) else None
+        # The tori share their values, so post-processing merges them before decomposing the union into pieces, each of
+        # which comes from both, while the cap and inline tetrahedron differ in friction and stay apart. Later entities
+        # reuse what the post-processing of the first gives, and their geoms still come from their own files.
+        geoms_assets = [
+            tuple((asset.file, asset.mesh) if isinstance(asset, MjcfAsset) else asset for asset in geom.assets)
+            for geom in entity.geoms
+        ]
+        assert len(geoms_assets) > 3
+        assert set(geoms_assets) == {(torus_a, torus_b), (cap,), () if tet is None else (tet,)}
+        vgeoms_asset = [
+            (vgeom.asset.file, vgeom.asset.mesh) if isinstance(vgeom.asset, MjcfAsset) else vgeom.asset
+            for vgeom in entity.vgeoms
+        ]
+        assert vgeoms_asset == [torus_a, torus_b, cap, tet]
+
+
+# ==================== Decimation Tests ====================
+
+
+@pytest.mark.required
+def test_duplicate_face_mesh_decimation():
+    verts = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+    faces = np.array([[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]])
+    tmesh = trimesh.Trimesh(verts, np.vstack((faces, faces)), process=False)
+
+    # A non-zero aggressiveness selects the lossy path, the only one on which the target face count is checked
+    gmesh = gs.Mesh.from_trimesh(mesh=tmesh, decimate=True, decimate_face_num=5, decimate_aggressiveness=2)
+    assert "decimated" not in gmesh.metadata
+    assert len(gmesh.trimesh.faces) == 4
+    assert gmesh.trimesh.is_watertight
+    assert_allclose(gmesh.trimesh.volume, 1.0 / 6.0, tol=gs.EPS)

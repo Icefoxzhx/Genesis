@@ -6,17 +6,18 @@ import torch
 
 import genesis as gs
 
-from ..utils import assert_allclose
+from ..utils.assertions import assert_allclose
 
 
 @pytest.fixture(scope="session")
 def joint_torque_pendulums():
-    # Four independent single-DOF pendulums (a point mass at distance 1 m from a hinge), one per gearbox-loss kind:
-    # none, armature inertia, Coulomb frictionloss, viscous damping. Spaced 2 m apart so they never collide.
+    # Five independent single-DOF pendulums (a point mass at distance 1 m from a hinge), one per gearbox-loss kind:
+    # none, armature inertia, Coulomb frictionloss, viscous damping, then armature inertia and viscous damping together.
+    # Spaced 2 m apart so they never collide.
     mjcf = ET.Element("mujoco", model="joint_torque_pendulums")
     ET.SubElement(mjcf, "compiler", angle="radian")
     worldbody = ET.SubElement(mjcf, "worldbody")
-    losses = (("0", "0", "0"), ("0.5", "0", "0"), ("0", "0.4", "0"), ("0", "0", "0.3"))
+    losses = (("0", "0", "0"), ("0.5", "0", "0"), ("0", "0.4", "0"), ("0", "0", "0.3"), ("0.5", "0", "0.3"))
     for i, (armature, frictionloss, damping) in enumerate(losses):
         arm = ET.SubElement(worldbody, "body", name=f"arm{i}", pos=f"{2 * i} 0 0")
         ET.SubElement(
@@ -36,13 +37,12 @@ def joint_torque_pendulums():
 
 @pytest.fixture(scope="session")
 def joint_torque_contact_pendulum():
-    # Single lossless pendulum; the wall it presses against is added separately in the test. armature is set to 0 to
-    # override the MJCF morph's nonzero default_armature.
+    # Single lossless pendulum; the wall it presses against is added separately in the test.
     mjcf = ET.Element("mujoco", model="joint_torque_contact_pendulum")
     ET.SubElement(mjcf, "compiler", angle="radian")
     worldbody = ET.SubElement(mjcf, "worldbody")
     arm = ET.SubElement(worldbody, "body", name="arm")
-    ET.SubElement(arm, "joint", name="hinge", type="hinge", axis="0 1 0", armature="0")
+    ET.SubElement(arm, "joint", name="hinge", type="hinge", axis="0 1 0")
     mass = ET.SubElement(arm, "body", pos="0 0 -1.0")
     ET.SubElement(mass, "geom", type="sphere", size="0.05", mass="1.0")
     return ET.tostring(mjcf, encoding="unicode")
@@ -51,9 +51,9 @@ def joint_torque_contact_pendulum():
 @pytest.mark.required
 @pytest.mark.parametrize("n_envs", [0, 2])
 def test_joint_torque(joint_torque_pendulums, show_viewer, tol, n_envs):
-    # One MJCF packs four single-DOF pendulums, each with a different gearbox loss (none, armature, frictionloss,
-    # damping); a single JointTorqueSensor reads all four output efforts. The loss parameters are read back from the
-    # built model so the assertions stay in sync with the MJCF.
+    # One MJCF packs five single-DOF pendulums, each with a different gearbox loss (none, armature, frictionloss,
+    # damping, armature with damping). A single JointTorqueSensor reads all five output efforts. The loss parameters are
+    # read back from the built model so the assertions stay in sync with the MJCF.
     MASS = 1.0  # link mass, kg
     LENGTH = 1.0  # pivot-to-mass distance, m
     RADIUS = 0.05  # mass sphere radius, m
@@ -77,14 +77,16 @@ def test_joint_torque(joint_torque_pendulums, show_viewer, tol, n_envs):
         show_viewer=show_viewer,
     )
     pendulums = scene.add_entity(
-        morph=gs.morphs.MJCF(
+        gs.morphs.MJCF(
             file=joint_torque_pendulums,
+            default_armature=0.0,
         ),
     )
-    sensor = scene.add_sensor(
+    sensor = pendulums.add_sensor(gs.sensors.JointTorque())
+    damped_sensor = pendulums.add_sensor(
         gs.sensors.JointTorque(
-            entity_idx=pendulums.idx,
-        ),
+            dofs_idx_local=gs.indices.Joint.named("j3", "j4"),
+        )
     )
     scene.build(n_envs=n_envs)
 
@@ -112,6 +114,7 @@ def test_joint_torque(joint_torque_pendulums, show_viewer, tol, n_envs):
 
         tau_s = sensor.read()
         tau_ctrl = pendulums.get_dofs_control_force()
+        assert_allclose(damped_sensor.read(), tau_s[..., 3:], tol=gs.EPS)
 
         # Newton ground truth: the sensor reads the physical effort reaching each link.
         tau_phys = effective_inertia * qacc_num + MASS * GRAVITY * LENGTH * torch.sin(theta_before)
@@ -124,6 +127,12 @@ def test_joint_torque(joint_torque_pendulums, show_viewer, tol, n_envs):
         assert_allclose((tau_s - tau_ctrl)[..., 1], -armature[..., 1] * qacc_num[..., 1], tol=tol)
         # Damping joint (index 3): sensor is reduced by damping * vel (velocity before the step).
         assert_allclose(tau_s[..., 3], tau_ctrl[..., 3] - damping[..., 3] * vel_prev[..., 3], tol=tol)
+        # Armature and damping joint (index 4): both losses add up.
+        assert_allclose(
+            (tau_s - tau_ctrl)[..., 4],
+            -armature[..., 4] * qacc_num[..., 4] - damping[..., 4] * vel_prev[..., 4],
+            tol=tol,
+        )
         # Friction (index 2) and damping (index 3) dissipate part of the command, so the sensor reads less than it
         # while the joints slide forward.
         assert (tau_s[..., 2] < tau_ctrl[..., 2]).all()
@@ -132,8 +141,7 @@ def test_joint_torque(joint_torque_pendulums, show_viewer, tol, n_envs):
         vel_prev = vel_after
 
 
-@pytest.mark.required
-@pytest.mark.parametrize("n_envs", [0, 2])
+@pytest.mark.parametrize("n_envs", [0, pytest.param(2, marks=pytest.mark.required)])
 def test_joint_torque_with_contact(joint_torque_contact_pendulum, show_viewer, tol, n_envs):
     # A lossless pendulum pressed against a fixed wall: contact forces flow through the equations of motion and never
     # appear in the sensor formula, so the reading stays equal to the commanded effort throughout the impact.
@@ -143,23 +151,20 @@ def test_joint_torque_with_contact(joint_torque_contact_pendulum, show_viewer, t
         show_viewer=show_viewer,
     )
     pendulum = scene.add_entity(
-        morph=gs.morphs.MJCF(
+        gs.morphs.MJCF(
             file=joint_torque_contact_pendulum,
+            default_armature=0.0,
         ),
     )
     # Box face at x=0.75; the mass (sphere r=0.05) at theta=pi/4 sits at x=0.707, so contact is active from step 1.
     scene.add_entity(
-        morph=gs.morphs.Box(
-            pos=(0.85, 0.0, -0.70),
+        gs.morphs.Box(
             size=(0.2, 0.5, 0.2),
+            pos=(0.85, 0.0, -0.70),
             fixed=True,
         ),
     )
-    sensor = scene.add_sensor(
-        gs.sensors.JointTorque(
-            entity_idx=pendulum.idx,
-        ),
-    )
+    sensor = pendulum.add_sensor(gs.sensors.JointTorque())
     scene.build(n_envs=n_envs)
 
     # Start at 45 deg already touching the wall; positive torque keeps pressing into it.

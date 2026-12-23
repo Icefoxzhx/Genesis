@@ -1,13 +1,14 @@
-from typing import TYPE_CHECKING, Annotated, Any, Generic, NamedTuple, Sequence, TypeVar
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Annotated, Any, Literal, NamedTuple
 
 import numpy as np
+
 from pydantic import BeforeValidator, Field, StrictBool, StrictInt, field_validator
 
 import genesis as gs
 from genesis.typing import (
     FArrayType,
     Grid3DFloatType,
-    IArrayType,
     LaxVec3FType,
     NonNegativeFloat,
     NonNegativeInt,
@@ -30,12 +31,13 @@ from genesis.typing import (
     Vec4FType,
     is_sequence,
 )
+from genesis.utils.warnings import warn_once
 
+from .. import indices
 from ..options import Options
 from .raycaster import DepthCameraPattern, RaycastPattern
 
 if TYPE_CHECKING:
-    from genesis.engine.scene import Scene
     from genesis.engine.sensors.base_sensor import Sensor
     from genesis.engine.sensors.contact_force import ContactForceSensor, ContactSensor
     from genesis.engine.sensors.imu import IMUSensor
@@ -55,7 +57,45 @@ else:
 CrossCouplingAxisType = RotationMatrixType | UnitIntervalVec3Type | float
 
 
-SensorT = TypeVar("SensorT", bound="Sensor")
+def _coerce_link_idx(item: Any) -> Any:
+    # A raw index keeps the meaning that the name of its option gives it, the index of a link in the solver the sensor
+    # reads. The key -1 of the properties of a temperature grid has a warning of its own (see 'TemperatureGrid').
+    if isinstance(item, (int, np.integer)) and not isinstance(item, bool):
+        if item == -1:
+            return -1
+        msg = (
+            "Raw link indices in sensor options are deprecated, since they depend on the order entities are added in. "
+            "Select links with gs.indices.Link.named(...), or all the links of some entities with "
+            "gs.indices.Entity.named(...), instead."
+        )
+        warn_once(_coerce_link_idx, msg)
+        return indices._SolverLink(idx=int(item))
+    # A selector of entities stands for all their links
+    if isinstance(item, indices._Selection) and not isinstance(item, indices._SolverLink):
+        return indices.Link._coerce(item)
+    return item
+
+
+def _coerce_dofs_idx(value: Any) -> Any:
+    # Raw indices keep the meaning that the name of their option gives them, local DOF indices of the entity, and a
+    # selector of entities or joints stands for all their DOFs
+    if value is None:
+        return value
+    if isinstance(value, indices._Selection):
+        return indices.Dof._coerce(value)
+    msg = (
+        "Raw DOF indices in sensor options are deprecated. Select DOFs with gs.indices.Dof or gs.indices.Joint instead."
+    )
+    warn_once(_coerce_dofs_idx, msg)
+    return indices.Dof.at(value)
+
+
+LinkIdxType = Annotated[indices.Link | indices._SolverLink, BeforeValidator(_coerce_link_idx)]
+LinksIdxType = Annotated[
+    tuple[LinkIdxType, ...],
+    BeforeValidator(lambda value: value if is_sequence(value) else (value,)),
+    Field(strict=False),
+]
 
 
 def _check_len_match(value, expected_len: int, name: str, ref_name: str):
@@ -66,7 +106,7 @@ def _check_len_match(value, expected_len: int, name: str, ref_name: str):
         )
 
 
-class SensorOptions(Options, Generic[SensorT]):
+class SensorOptions[SensorT: "Sensor"](Options):
     """
     Base class for all sensor options.
 
@@ -84,15 +124,16 @@ class SensorOptions(Options, Generic[SensorT]):
         The jitter in seconds modeled as a random additive delay sampled uniformly in ``[0, jitter)`` each step.
         Jitter cannot be greater than delay.
     draw_debug : bool
-        If True and visualizer is active, the sensor will draw debug shapes in the scene. Defaults to False.
+        Whether the readings of the sensor are drawn as markers, which the interactive viewer and the debug cameras
+        draw. Defaults to False.
     """
 
     history_length: NonNegativeInt = 0
     delay: NonNegativeFloat = 0.0
     jitter: NonNegativeFloat = 0.0
     draw_debug: StrictBool = False
-    # -1 means not link-attached. None is accepted from users and normalized to -1 so SensorManager can sort uniformly.
-    entity_idx: StrictInt = Field(default=-1, ge=-1)
+    # Deprecated (see 'Scene.add_sensor'), -1 or None for a static sensor
+    entity_idx: StrictInt = Field(default=-1, ge=-1, exclude=True, repr=False)
 
     @field_validator("entity_idx", mode="before")
     @classmethod
@@ -103,60 +144,40 @@ class SensorOptions(Options, Generic[SensorT]):
         if self.jitter > self.delay:
             gs.raise_exception(f"{type(self).__name__}: Jitter must be less than or equal to read delay.")
 
-    def validate_scene(self, scene: "Scene"):
-        """
-        Validate the sensor options values before the sensor is added to the scene.
 
-        Use pydantic's model_post_init() for validation that does not require scene context.
-        """
-        assert scene.sim is not None
-        if self.delay > 0:
-            delay_hz = self.delay / scene.sim.dt
-            if not np.isclose(delay_hz, round(delay_hz), atol=gs.EPS):
-                gs.logger.warning(
-                    f"{type(self).__name__}: Read delay should be a multiple of the simulation time step. Got "
-                    f"{self.delay} and {scene.sim.dt}. Actual read delay will be {1 / round(delay_hz)}."
-                )
-
-
-class KinematicSensorOptionsMixin(SensorOptions[SensorT]):
+class KinematicSensorOptionsMixin[SensorT: "Sensor"](SensorOptions[SensorT]):
     """
     Base options class for sensors attached to a KinematicEntity (or any subclass, including RigidEntity).
 
     Use this base for sensors whose output is purely kinematic and does not depend on physics-derived quantities like
     contact forces or inertial dynamics.
 
+    The offsets of the sensor are taken in the frame of the link it is attached to (see ``Scene.add_sensor``), so the
+    same options attach the same sensor to the same link of any identical entity.
+
     Parameters
     ----------
-    entity_idx : int
-        The global entity index of the entity to which this sensor is attached. -1 or None for static sensors.
-    link_idx_local : int, optional
-        The local index of the link of the entity to which this sensor is attached.
     pos_offset : array-like[float, float, float], optional
         The positional offset of the sensor from the link.
     euler_offset : array-like[float, float, float], optional
         The rotational offset of the sensor from the link in degrees.
     """
 
-    link_idx_local: NonNegativeInt = 0
+    link_idx_local: NonNegativeInt = Field(default=0, exclude=True, repr=False)
     pos_offset: Vec3FType = (0.0, 0.0, 0.0)
     euler_offset: Vec3FType = (0.0, 0.0, 0.0)
 
-    def validate_scene(self, scene: "Scene"):
-        from genesis.engine.entities import KinematicEntity
-
-        super().validate_scene(scene)
-        if self.entity_idx >= 0:
-            if self.entity_idx >= len(scene.entities):
-                gs.raise_exception(f"Invalid entity index {self.entity_idx}.")
-            entity = scene.entities[self.entity_idx]
-            if not isinstance(entity, KinematicEntity):
-                gs.raise_exception(f"Entity at index {self.entity_idx} is not a KinematicEntity.")
-            if self.link_idx_local >= entity.n_links:
-                gs.raise_exception(f"Invalid link index {self.link_idx_local} for entity {self.entity_idx}.")
+    def model_post_init(self, context: Any) -> None:
+        super().model_post_init(context)
+        if self.model_fields_set.intersection(("entity_idx", "link_idx_local")):
+            msg = (
+                "'entity_idx' and 'link_idx_local' are deprecated. Add the sensor with 'entity.add_sensor(...)' or "
+                "'link.add_sensor(...)' instead."
+            )
+            warn_once(type(self), msg)
 
 
-class RigidSensorOptionsMixin(KinematicSensorOptionsMixin[SensorT]):
+class RigidSensorOptionsMixin[SensorT: "Sensor"](KinematicSensorOptionsMixin[SensorT]):
     """
     Options for sensors that require a RigidEntity specifically (e.g. contact, contact force, IMU, tactile).
 
@@ -164,31 +185,20 @@ class RigidSensorOptionsMixin(KinematicSensorOptionsMixin[SensorT]):
     here.
     """
 
-    def validate_scene(self, scene: "Scene"):
-        from genesis.engine.entities import RigidEntity
 
-        super().validate_scene(scene)
-        if self.entity_idx >= 0:
-            entity = scene.entities[self.entity_idx]
-            if not isinstance(entity, RigidEntity):
-                gs.raise_exception(f"Entity at index {self.entity_idx} is not a RigidEntity.")
-
-
-class RigidEntitySensorOptionsMixin(RigidSensorOptionsMixin[SensorT]):
+class RigidEntitySensorOptionsMixin[SensorT: "Sensor"](RigidSensorOptionsMixin[SensorT]):
     """
-    Options for a sensor bound to a whole RigidEntity (e.g. joint-space sensors), where the attachment is mandatory:
-    entity_idx must refer to an existing RigidEntity, static sensors are not allowed.
+    Options for a sensor that measures nothing without a RigidEntity.
+
+    The attachment is mandatory: the sensor is attached to a RigidEntity or one of its links, static sensors are not
+    allowed. Such are the joint-space sensors, bound to a whole entity, and the sensors measuring a quantity of their
+    link (contacts, contact force, temperature).
 
     The link offset parameters are inherited from RigidSensorOptionsMixin but ignored by joint-space sensors.
     """
 
-    def validate_scene(self, scene: "Scene"):
-        super().validate_scene(scene)
-        if self.entity_idx < 0:
-            gs.raise_exception(f"{type(self).__name__} requires entity_idx >= 0, got {self.entity_idx}.")
 
-
-class ContactFilterOptionsMixin(RigidSensorOptionsMixin[SensorT]):
+class ContactFilterOptionsMixin[SensorT: "Sensor"](RigidSensorOptionsMixin[SensorT]):
     """
     Shared options for the contact sensors whose reading can be scoped to ignore contacts with chosen counterpart
     links -- Contact, ContactForce, and the contact-driven tactile probes (ContactProbe, ContactDepthProbe,
@@ -196,26 +206,17 @@ class ContactFilterOptionsMixin(RigidSensorOptionsMixin[SensorT]):
 
     Parameters
     ----------
-    filter_link_idx : array-like[int], optional
-        Global rigid link indices (solver link space). Contacts with the sensor link whose other participant is one
-        of these links are ignored: the sensor behaves as if those counterparts were not touching. Use it to scope a
-        reading to a chosen set of contacts (e.g. force on a foot from the ground, excluding self-contact). Default
-        is empty, so every contact with the sensor link counts.
+    filter_link_idx : gs.indices.Entity | gs.indices.Link | sequence of them, optional
+        The links whose contacts with the sensor link are ignored, the sensor behaving as if they were not touching.
+        Use it to scope a reading to a chosen set of contacts (e.g. force on a foot from the ground, excluding
+        self-contact). An entity selector stands for all the links of its entities. Default is empty, so every contact
+        with the sensor link counts.
     """
 
-    filter_link_idx: OptionalIArrayType = Field(default_factory=tuple)
-
-    def validate_scene(self, scene: "Scene"):
-        super().validate_scene(scene)
-        if self.filter_link_idx:
-            n_links = scene.sim.rigid_solver.n_links
-            if np.any(np.array(self.filter_link_idx) < 0) or np.any(np.array(self.filter_link_idx) >= n_links):
-                gs.raise_exception(
-                    f"{type(self).__name__}: filter_link_idx must be in [0, {n_links}). Got {self.filter_link_idx}."
-                )
+    filter_link_idx: LinksIdxType = ()
 
 
-class SimpleSensorOptions(SensorOptions[SensorT]):
+class SimpleSensorOptions[SensorT: "Sensor"](SensorOptions[SensorT]):
     """
     Options carrying SimpleSensor's imperfection parameters.
 
@@ -242,7 +243,7 @@ class SimpleSensorOptions(SensorOptions[SensorT]):
     random_walk: FArrayType | float = 0.0
 
 
-class ProbeSensorOptionsMixin(SensorOptions[SensorT]):
+class ProbeSensorOptionsMixin[SensorT: "Sensor"](SensorOptions[SensorT]):
     """
     Base options class for sensors that use local probe points.
 
@@ -283,7 +284,7 @@ class ProbeSensorOptionsMixin(SensorOptions[SensorT]):
                 )
 
 
-class ProbesWithNormalSensorOptionsMixin(ProbeSensorOptionsMixin[SensorT]):
+class ProbesWithNormalSensorOptionsMixin[SensorT: "Sensor"](ProbeSensorOptionsMixin[SensorT]):
     """
     Probe options for sensors that also define one normal per probe, or one shared normal.
     """
@@ -328,26 +329,19 @@ class JointTorque(RigidEntitySensorOptionsMixin["JointTorqueSensor"], SimpleSens
 
     Parameters
     ----------
-    entity_idx : int
-        Scene-level index of the RigidEntity to sense. Must be >= 0.
-    dofs_idx_local : array-like[int] | None, optional
-        Local DOF indices within the entity. ``None`` (default) selects all DOFs.
+    dofs_idx_local : gs.indices.Dof | gs.indices.Joint, optional
+        The DOFs of the entity to measure, a joint selector standing for all the DOFs of its joints. Defaults to every
+        DOF of the entity.
     """
 
-    dofs_idx_local: OptionalIArrayType | None = None
-
-    def validate_scene(self, scene: "Scene"):
-        super().validate_scene(scene)
-        entity = scene.entities[self.entity_idx]
-        if entity.n_dofs == 0:
-            gs.raise_exception(f"JointTorque: entity at index {self.entity_idx} has no DOFs.")
-        if self.dofs_idx_local is not None and any(i < 0 or i >= entity.n_dofs for i in self.dofs_idx_local):
-            gs.raise_exception(
-                f"JointTorque: dofs_idx_local contains out-of-range indices for entity with {entity.n_dofs} DOFs."
-            )
+    dofs_idx_local: Annotated[indices.Dof | None, BeforeValidator(_coerce_dofs_idx)] = None
 
 
-class Contact(ContactFilterOptionsMixin["ContactSensor"], SimpleSensorOptions["ContactSensor"]):
+class Contact(
+    RigidEntitySensorOptionsMixin["ContactSensor"],
+    ContactFilterOptionsMixin["ContactSensor"],
+    SimpleSensorOptions["ContactSensor"],
+):
     """
     Sensor that returns bool based on whether associated RigidLink is in contact.
 
@@ -368,7 +362,11 @@ class Contact(ContactFilterOptionsMixin["ContactSensor"], SimpleSensorOptions["C
     debug_color: UnitIntervalVec4Type = (1.0, 0.0, 1.0, 0.5)
 
 
-class ContactForce(ContactFilterOptionsMixin["ContactForceSensor"], SimpleSensorOptions["ContactForceSensor"]):
+class ContactForce(
+    RigidEntitySensorOptionsMixin["ContactForceSensor"],
+    ContactFilterOptionsMixin["ContactForceSensor"],
+    SimpleSensorOptions["ContactForceSensor"],
+):
     """
     Sensor that returns the total contact force being applied to the associated RigidLink in its local frame.
 
@@ -423,7 +421,9 @@ class TemperatureProperties(NamedTuple):
     emissivity: float = 0.9
 
 
-class TemperatureGrid(RigidSensorOptionsMixin["TemperatureGridSensor"], SimpleSensorOptions["TemperatureGridSensor"]):
+class TemperatureGrid(
+    RigidEntitySensorOptionsMixin["TemperatureGridSensor"], SimpleSensorOptions["TemperatureGridSensor"]
+):
     """
     Sensor that returns the temperature in Celsius of the associated RigidLink in its local frame.
 
@@ -431,10 +431,13 @@ class TemperatureGrid(RigidSensorOptionsMixin["TemperatureGridSensor"], SimpleSe
 
     Parameters
     ----------
-    properties_dict: dict[int, TemperatureProperties]
-        A dictionary which maps link indices to their temperature-related material properties. Key `-1` is
-        used as the default for links not present in the dict; if omitted, unlisted links are ignored in contacts.
-        This parameter is shared across all Temperature sensors (dicts will be merged).
+    properties_dict: dict[gs.indices.Entity | gs.indices.Link, TemperatureProperties]
+        The temperature-related material properties of the links each key selects, an entity selector standing for all
+        the links of its entities. A link selected by several keys raises as the scene builds. This parameter is shared
+        across all Temperature sensors (dicts will be merged).
+    default_properties: TemperatureProperties | None
+        The properties of the links that no key of ``properties_dict`` selects. If omitted, those links are ignored in
+        contacts. This parameter is shared across all Temperature sensors.
     ambient_temperature: float
         The ambient temperature in Celsius. Default is 21 degrees C.
         This parameter is shared across all Temperature sensors (the last one set will be used).
@@ -458,7 +461,11 @@ class TemperatureGrid(RigidSensorOptionsMixin["TemperatureGridSensor"], SimpleSe
         The range of temperatures to visualize in the debug mode. Defaults to (0.0, 100.0).
     """
 
-    properties_dict: dict[int, TemperatureProperties] = Field(default_factory=dict)
+    properties_dict: dict[
+        Annotated[indices.Entity | indices.Link | indices._SolverLink | Literal[-1], BeforeValidator(_coerce_link_idx)],
+        TemperatureProperties,
+    ] = Field(default_factory=dict)
+    default_properties: TemperatureProperties | None = None
     ambient_temperature: float | None = None
     convection_coefficient: float | None = None
     simulate_all_link_temperatures: bool = False
@@ -468,6 +475,11 @@ class TemperatureGrid(RigidSensorOptionsMixin["TemperatureGridSensor"], SimpleSe
     sensor_time_constant: NonNegativeFloat = 0.0
     contact_depth_weight: NonNegativeFloat = 1.0
     debug_temperature_range: Vec2FType = (0.0, 100.0)
+
+    def model_post_init(self, context: Any) -> None:
+        super().model_post_init(context)
+        if -1 in self.properties_dict:
+            warn_once(type(self), "The key -1 of 'properties_dict' is deprecated. Set 'default_properties' instead.")
 
 
 class IMU(RigidSensorOptionsMixin["IMUSensor"], SimpleSensorOptions["IMUSensor"]):
@@ -519,9 +531,9 @@ class IMU(RigidSensorOptionsMixin["IMUSensor"], SimpleSensorOptions["IMUSensor"]
     debug_acc_scale: float, optional
         The scale factor for the debug acceleration arrow. Defaults to 0.01.
     debug_gyro_color : array-like[float, float, float, float], optional
-        The rgba color of the debug gyroscope arrow. Defaults to (0.0, 1.0, 0.0, 0.6).
+        The rgba color of the debug gyroscope circular arrow. Defaults to (0.0, 1.0, 0.0, 0.6).
     debug_gyro_scale: float, optional
-        The scale factor for the debug gyroscope arrow. Defaults to 0.01.
+        The scale factor for the ring radius of the debug gyroscope circular arrow. Defaults to 0.01.
     debug_mag_color : array-like[float, float, float, float], optional
         The rgba color of the debug magnetometer arrow. Defaults to (0.0, 0.0, 1.0, 0.6).
     debug_mag_scale: float, optional
@@ -577,10 +589,9 @@ class SurfaceDistanceProbe(
 
     The read() output will provide the distances, and the nearest points can be accessed with `sensor.nearest_points`.
 
-    Attached to a rigid entity link. Takes a list of local probe positions and a list of global link indices
-    to track; for each probe, outputs the distance and nearest point (world frame) to the closest mesh
-    surface among the tracked links. If no mesh is within max_range, reports max_range and the probe
-    position as nearest point.
+    Attached to a rigid entity link. Takes a list of local probe positions and the links to track; for each probe,
+    outputs the distance and nearest point (world frame) to the closest mesh surface among the tracked links. If no
+    mesh is within max_range, reports max_range and the probe position as nearest point.
 
     Parameters
     ----------
@@ -589,21 +600,13 @@ class SurfaceDistanceProbe(
     probe_radius : float | array-like[float]
         Maximum sensing range in meters. When no mesh is within this distance, distance is clamped to the probe
         radius and nearest points is the probe position. Default: 0.5. Also controls the outer debug sphere.
-    track_link_idx : array-like[int]
-        Global link indices (solver link space) whose mesh geoms are used for distance queries.
+    track_link_idx : gs.indices.Entity | gs.indices.Link | sequence of them
+        The links whose mesh geoms are used for distance queries, an entity selector standing for all the links of its
+        entities.
     """
 
     probe_radius: PositiveFArrayType | PositiveFloat = 0.5
-    track_link_idx: IArrayType = Field(default_factory=tuple)
-
-    def validate_scene(self, scene: "Scene"):
-        super().validate_scene(scene)
-        n_links = scene.sim.rigid_solver.n_links
-        for i, link_idx in enumerate(self.track_link_idx):
-            if not (0 <= link_idx < n_links):
-                gs.raise_exception(
-                    f"SurfaceDistanceProbe track_link_idx[{i}]={link_idx} is out of range [0, {n_links})."
-                )
+    track_link_idx: LinksIdxType = ()
 
 
 class Raycaster(KinematicSensorOptionsMixin["RaycasterSensor"], SimpleSensorOptions["RaycasterSensor"]):
@@ -646,6 +649,7 @@ class Raycaster(KinematicSensorOptionsMixin["RaycasterSensor"], SimpleSensorOpti
     debug_ray_hit_color: Vec4FType = (1.0, 0.5, 0.5, 1.0)
 
     def model_post_init(self, context: Any) -> None:
+        super().model_post_init(context)
         if self.no_hit_value is None:
             self.no_hit_value = self.max_range
         if self.max_range <= self.min_range:

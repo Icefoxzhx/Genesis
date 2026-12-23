@@ -1,5 +1,4 @@
 import logging
-import os
 import sys
 import tempfile
 import weakref
@@ -8,13 +7,27 @@ from typing import TYPE_CHECKING, cast
 
 import numpy as np
 
+import quadrants as qd
+
 import genesis as gs
 import genesis.utils.geom as gu
-from genesis.engine.entities.rigid_entity.rigid_link import RHO_MUJOCO, RHO_OBJECT, RHO_ROBOT
+from genesis.engine.entities.rigid_entity.inertial import RHO_MUJOCO, RHO_OBJECT, RHO_ROBOT
+from genesis.engine.entities.rigid_entity.rigid_entity import compute_forward_kinematics
 from genesis.engine.materials.FEM.cloth import Cloth
+from genesis.engine.solvers.base_solver import CheckpointMixin, ErrnoMixin
+from genesis.engine.solvers.rigid.abd.misc import func_add_external_wrench
+from genesis.engine.solvers.rigid.data import LinksState
 from genesis.options.solvers import IPCCouplerOptions, RigidOptions
 from genesis.repr_base import RBC
-from genesis.utils.misc import geometric_mean, harmonic_mean, qd_to_numpy, tensor_to_array
+from genesis.utils.data import ENVS, Data, DataKind, field
+from genesis.utils.misc import (
+    BatchedMixin,
+    BuildableMixin,
+    geometric_mean,
+    harmonic_mean,
+    qd_to_numpy,
+    tensor_to_array,
+)
 
 if TYPE_CHECKING:
     from genesis.engine.entities import FEMEntity, RigidEntity
@@ -76,26 +89,57 @@ def _animate_rigid_link(coupler_ref, link, env_idx, info):
     if coupler is None:
         gs.raise_exception("IPCCoupler was garbage collected while animator callback is still active.")
 
-    geom_slots = info.geo_slots()
-    if not geom_slots:
+    geo_slots = info.geo_slots()
+    if not geo_slots:
         return
-    geom = geom_slots[0].geometry()
+    geo = geo_slots[0].geometry()
 
     # Enable constraint and set target transform (q_genesis^n)
-    is_constrained_attr = geom.instances().find(uipc.builtin.is_constrained)
-    aim_transform_attr = geom.instances().find(uipc.builtin.aim_transform)
+    is_constrained_attr = geo.instances().find(uipc.builtin.is_constrained)
+    aim_transform_attr = geo.instances().find(uipc.builtin.aim_transform)
     assert is_constrained_attr and aim_transform_attr
     uipc.view(is_constrained_attr)[0] = 1
     uipc.view(aim_transform_attr)[:] = coupler._abd_transforms_by_link[link][env_idx]
 
 
-class IPCCoupler(RBC):
+@qd.kernel
+def kernel_add_links_coupling_wrench(
+    links_idx: qd.types.ndarray(),
+    links_force: qd.types.ndarray(),
+    links_torque: qd.types.ndarray(),
+    links_state: LinksState,
+):
+    """Apply the coupling force at the origin of each link and the coupling torque, over the next substep."""
+    for i_l_, i_b in qd.ndrange(links_idx.shape[0], links_force.shape[0]):
+        i_l = links_idx[i_l_]
+        func_add_external_wrench(
+            i_l,
+            i_b,
+            links_state.pos[i_l, i_b],
+            force=qd.Vector([links_force[i_b, i_l_, 0], links_force[i_b, i_l_, 1], links_force[i_b, i_l_, 2]]),
+            torque=qd.Vector([links_torque[i_b, i_l_, 0], links_torque[i_b, i_l_, 1], links_torque[i_b, i_l_, 2]]),
+            links_state=links_state,
+            is_exact=False,
+        )
+
+
+class IPCCouplerState(Data, kind=DataKind.STATE):
+    """Runtime state of the IPC coupler that Genesis holds, the IPC world holding the rest."""
+
+    # The error flags of each env, which no kernel of the coupler raises (see 'ErrnoMixin.register_errors')
+    errno: qd.Tensor = field(int, shape=(ENVS,))
+
+
+class IPCCoupler(BuildableMixin, BatchedMixin, ErrnoMixin, CheckpointMixin, RBC):
     """
     Coupler class for handling Incremental Potential Contact (IPC) simulation coupling.
 
     This coupler manages the communication between Genesis solvers and the IPC system,
-    including rigid bodies (as ABD objects) and FEM bodies in a unified contact framework.
+    including rigid links (as ABD bodies) and FEM entities in a unified contact framework.
     """
+
+    # Whether the coupler supports a scene with `requires_grad` (see 'Solver.is_differentiable')
+    is_differentiable = False
 
     def __init__(self, simulator: "Simulator", options: IPCCouplerOptions) -> None:
         """
@@ -116,36 +160,40 @@ class IPCCoupler(RBC):
             )
 
         self.sim = simulator
+        self.ipc_coupler_state: IPCCouplerState | None = None
         self.options = options
 
         # Define some proxies for convenience
         self.rigid_solver: "RigidSolver" = self.sim.rigid_solver
         self.fem_solver: "FEMSolver" = self.sim.fem_solver
 
-        self._constraint_strength_translation_scaled = self.options.constraint_strength_translation / self.sim.dt**2
-        self._constraint_strength_rotation_scaled = self.options.constraint_strength_rotation / self.sim.dt**2
-
         # ==== IPC System Infrastructure ====
+        # The soft-constraint strengths coupling a rigid link to its Genesis pose, 'constraint_strength_translation'
+        # and 'constraint_strength_rotation', are scaled by the inverse square of the substep interval to reach the
+        # units the IPC world expects. That interval is only known once every solver has derived its substeps, so the
+        # initialization of both of them, and of the IPC scene, is postponed to build time.
+        self._constraint_strength_translation_scaled: float | None = None
+        self._constraint_strength_rotation_scaled: float | None = None
         self._ipc_engine: Engine | None = None
         self._ipc_world: World | None = None
-        self._ipc_scene = Scene(build_ipc_scene_config(self.options, self.sim.options))
+        self._ipc_scene: Scene | None = None
         self._ipc_subscenes: list[SubsceneElement] = []
-        self._ipc_constitution_tabular = self._ipc_scene.constitution_tabular()
-        self._ipc_contact_tabular = self._ipc_scene.contact_tabular()
-        self._ipc_subscene_tabular = self._ipc_scene.subscene_tabular()
-        self._ipc_objects = self._ipc_scene.objects()
-        self._ipc_animator = self._ipc_scene.animator()
+        self._ipc_constitution_tabular = None
+        self._ipc_contact_tabular = None
+        self._ipc_subscene_tabular = None
+        self._ipc_objects = None
+        self._ipc_animator = None
 
         # ==== IPC Constitutions ====
         self._ipc_abd: AffineBodyConstitution | None = None
-        self._ipc_stk: StableNeoHookean | None = None
-        self._ipc_stc: SoftTransformConstraint | None = None
-        self._ipc_nks: StrainLimitingBaraffWitkinShell | None = None
-        self._ipc_dsb: DiscreteShellBending | None = None
-        self._ipc_eac: ExternalArticulationConstraint | None = None
+        self._ipc_stable_neo_hookean: StableNeoHookean | None = None
+        self._ipc_soft_transform_constraint: SoftTransformConstraint | None = None
+        self._ipc_strain_limiting_shell: StrainLimitingBaraffWitkinShell | None = None
+        self._ipc_shell_bending: DiscreteShellBending | None = None
+        self._ipc_articulation: ExternalArticulationConstraint | None = None
 
         # ==== IPC Contact Elements ====
-        self._ipc_no_collision_contact: ContactElement = self._ipc_contact_tabular.create("no_collision_contact")
+        self._ipc_no_collision_contact: ContactElement | None = None
         self._ipc_fem_contacts: dict["FEMEntity", ContactElement] = {}
         self._ipc_cloth_contacts: dict["FEMEntity", ContactElement] = {}
         self._ipc_abd_contacts: dict["RigidEntity", ContactElement] = {}
@@ -160,7 +208,7 @@ class IPCCoupler(RBC):
         # ==== ABD Geometry & State ====
         self._abd_slots_by_link: dict["RigidLink", list[GeometrySlot]] = {}
         self._abd_state_feature: AffineBodyStateAccessorFeature | None = None
-        self._abd_state_geom: SimplicialComplex | None = None  # Geometry for batch data transfer
+        self._abd_state_geo: SimplicialComplex | None = None  # Geometry for batch data transfer
         self._abd_data_by_link: dict["RigidLink", list[ABDLinkEntry]] = {}
 
         # ==== Two-Way Coupling State ====
@@ -178,17 +226,35 @@ class IPCCoupler(RBC):
     # Section 1: Configuration API
     # ============================================================
 
-    def build(self) -> None:
+    @gs.assert_unbuilt
+    def build(self, n_envs: int) -> None:
         """Build IPC system"""
+        super().build(n_envs)
+        self.ipc_coupler_state = IPCCouplerState(sizes=dict(envs=self.n_envs_))
+        self.register_errors(self.ipc_coupler_state.errno, {})
         # IPC coupler builds a single IPC scene shared across all envs, so it requires
         # identical geometry topology (links, joints, geoms) across environments.
         # Batched info options allow per-env topology which is incompatible.
         if self.rigid_solver.is_active:
-            rigid_options = cast(RigidOptions, self.rigid_solver._options)
+            rigid_options = cast(RigidOptions, self.rigid_solver.options)
             if rigid_options.batch_links_info or rigid_options.batch_dofs_info or rigid_options.batch_joints_info:
                 gs.raise_exception(
                     "IPC coupler does not support batched rigid info (batch_links_info, batch_dofs_info, "
                     "batch_joints_info). Please disable these options when using IPC coupling."
+                )
+
+        # The IPC world is built with one gravity, the scene's, and applies it to every body it couples, whether the
+        # coupling runs one way or two. A solver asking for a different one is therefore refused, while a solver asking
+        # for the scene's own, explicitly or by inheriting it, gets what the world already applies.
+        # FIXME: 'Solver.set_gravity' is not honored either, and goes through: it writes a solver buffer the IPC world
+        # never reads, and there is nothing to detect it by, the world being built long before the write.
+        gravity_scene = self.sim.options.gravity
+        for solver in (self.rigid_solver, self.fem_solver):
+            gravity_solver = solver.options.gravity
+            if solver.is_active and not np.allclose(gravity_solver, gravity_scene, atol=gs.EPS):
+                gs.raise_exception(
+                    f"{type(solver).__name__} specifies a gravity of {tuple(gravity_solver)}, which the IPC coupler "
+                    f"cannot honor: every body it couples falls under the {tuple(gravity_scene)} of 'SimOptions'."
                 )
 
         self._init_ipc()
@@ -199,6 +265,32 @@ class IPCCoupler(RBC):
 
         if self.options._show_ipc_gui:
             self._init_ipc_gui()
+        self._is_built = True
+
+    def destroy(self) -> None:
+        # uipc frees what it allocated with the last reference to it, so the objects derived from the IPC scene are
+        # dropped first, then the scene, the world and the engine in reverse creation order
+        self._ipc_gui = None
+        self._abd_state_feature = None
+        self._abd_state_geo = None
+        self._ipc_no_collision_contact = None
+        for contacts in (
+            self._ipc_fem_contacts,
+            self._ipc_cloth_contacts,
+            self._ipc_abd_contacts,
+            self._ipc_ground_contacts,
+        ):
+            contacts.clear()
+        self._ipc_subscenes.clear()
+        self._ipc_animator = None
+        self._ipc_objects = None
+        self._ipc_subscene_tabular = None
+        self._ipc_contact_tabular = None
+        self._ipc_constitution_tabular = None
+        self._ipc_scene = None
+        self._ipc_world = None
+        self._ipc_engine = None
+        self._is_built = False
 
     def _setup_coupling_config(self):
         """Read coup_type, coup_links, and collision settings from entity materials."""
@@ -224,6 +316,12 @@ class IPCCoupler(RBC):
                         f"Coupling type 'external_articulation' is not supported."
                     )
             gs.logger.debug(f"Rigid entity {i_e}: coupling type '{coup_type.name.lower()}'")
+
+            if entity.spec.patches:
+                gs.raise_exception(
+                    f"Entity '{entity.name}' sets a density or a friction on selected links or geoms, which the IPC "
+                    "coupler does not support. Set it on the material instead."
+                )
 
             # Resolve link filter from material
             link_filter_names = entity.material.coup_links
@@ -259,17 +357,28 @@ class IPCCoupler(RBC):
             uipc.Logger.set_level(uipc.Logger.Level.Error)
             uipc.Timer.disable_all()
 
-        # Create workspace directory for IPC output, named after scene UID.
-        workspace = os.path.join(tempfile.gettempdir(), f"genesis_ipc_{self.sim.scene.uid.full()}")
-        os.makedirs(workspace, exist_ok=False)
+        # Create a workspace directory of its own for IPC output
+        workspace = tempfile.mkdtemp(prefix="genesis_ipc_")
 
         # Note: gpu_device option may need to be set via CUDA environment variables (CUDA_VISIBLE_DEVICES)
         # before Genesis initialization, as libuipc Engine does not expose device selection in constructor
         self._ipc_engine = Engine("cuda", workspace)
         self._ipc_world = World(self._ipc_engine)
 
+        substep_dt = self.sim.substep_dt
+        self._constraint_strength_translation_scaled = self.options.constraint_strength_translation / substep_dt**2
+        self._constraint_strength_rotation_scaled = self.options.constraint_strength_rotation / substep_dt**2
+
+        self._ipc_scene = Scene(build_ipc_scene_config(self.options, self.sim.options, substep_dt))
+        self._ipc_constitution_tabular = self._ipc_scene.constitution_tabular()
+        self._ipc_contact_tabular = self._ipc_scene.contact_tabular()
+        self._ipc_subscene_tabular = self._ipc_scene.subscene_tabular()
+        self._ipc_objects = self._ipc_scene.objects()
+        self._ipc_animator = self._ipc_scene.animator()
+        self._ipc_no_collision_contact = self._ipc_contact_tabular.create("no_collision_contact")
+
         # Set up sub-scenes for multi-environment to isolate per-environment contacts if batched
-        for env_idx in range(self.sim._B):
+        for env_idx in range(self.n_envs_):
             ipc_subscene = self._ipc_subscene_tabular.create(f"subscene_{env_idx}")
             for other_ipc_subscene in self._ipc_subscenes:
                 self._ipc_subscene_tabular.insert(other_ipc_subscene, ipc_subscene, False)
@@ -283,8 +392,11 @@ class IPCCoupler(RBC):
 
         # Add rigid geoms and articulated entities to IPC based on per-entity coupling types
         if self.rigid_solver.is_active:
-            self._add_rigid_geoms_to_ipc()
-            self._add_articulation_entities_to_ipc()
+            links_pos, links_quat, _, _, joints_xanchor, joints_xaxis = compute_forward_kinematics(
+                self.rigid_solver.entities, n_envs=self.n_envs_
+            )
+            self._add_rigid_geoms_to_ipc(links_pos, links_quat)
+            self._add_articulation_entities_to_ipc(joints_xanchor, joints_xaxis)
 
         # Register all per-entity contact pair models with per-material friction
         self._register_contact_pairs()
@@ -292,9 +404,15 @@ class IPCCoupler(RBC):
     def _add_fem_entities_to_ipc(self) -> None:
         """Add FEM entities to the existing IPC scene (includes both volumetric FEM and cloth)"""
 
-        # Create constitutions based on entity types present
         entity: "FEMEntity"
-        for env_idx in range(self.sim._B):
+        for entity in cast(list["FEMEntity"], self.fem_solver.entities):
+            if entity.spec.patches:
+                gs.raise_exception(
+                    f"Entity '{entity.name}' sets quantities on selected vertices, which the IPC coupler does not support."
+                )
+
+        # Create constitutions based on entity types present
+        for env_idx in range(self.n_envs_):
             for i_e, entity in enumerate(cast(list["FEMEntity"], self.fem_solver.entities)):
                 is_cloth = isinstance(entity.material, Cloth)
                 solver_type = "cloth" if is_cloth else "fem"
@@ -314,7 +432,7 @@ class IPCCoupler(RBC):
 
                 # ---- Apply constitutions ----
                 # Add to contact subscene (only for multi-environment)
-                if self.sim.n_envs > 0:
+                if self.n_envs > 0:
                     self._ipc_subscenes[env_idx].apply_to(mesh)
 
                 # Apply per-entity contact element (created once per entity on first env iteration)
@@ -329,31 +447,31 @@ class IPCCoupler(RBC):
 
                 # Apply material constitution based on type
                 if is_cloth:
-                    if self._ipc_nks is None:
-                        self._ipc_nks = StrainLimitingBaraffWitkinShell()
-                        self._ipc_constitution_tabular.insert(self._ipc_nks)
+                    if self._ipc_strain_limiting_shell is None:
+                        self._ipc_strain_limiting_shell = StrainLimitingBaraffWitkinShell()
+                        self._ipc_constitution_tabular.insert(self._ipc_strain_limiting_shell)
 
                     # Apply shell material for cloth
                     moduli = ElasticModuli2D.youngs_poisson(entity.material.E, entity.material.nu)
-                    self._ipc_nks.apply_to(
+                    self._ipc_strain_limiting_shell.apply_to(
                         mesh, moduli=moduli, mass_density=entity.material.rho, thickness=entity.material.thickness
                     )
 
                     # Apply bending stiffness if specified
                     if entity.material.bending_stiffness is not None:
-                        if self._ipc_dsb is None:
-                            self._ipc_dsb = DiscreteShellBending()
-                            self._ipc_constitution_tabular.insert(self._ipc_dsb)
+                        if self._ipc_shell_bending is None:
+                            self._ipc_shell_bending = DiscreteShellBending()
+                            self._ipc_constitution_tabular.insert(self._ipc_shell_bending)
 
-                        self._ipc_dsb.apply_to(mesh, bending_stiffness=entity.material.bending_stiffness)
+                        self._ipc_shell_bending.apply_to(mesh, bending_stiffness=entity.material.bending_stiffness)
                 else:
-                    if self._ipc_stk is None:
-                        self._ipc_stk = StableNeoHookean()
-                        self._ipc_constitution_tabular.insert(self._ipc_stk)
+                    if self._ipc_stable_neo_hookean is None:
+                        self._ipc_stable_neo_hookean = StableNeoHookean()
+                        self._ipc_constitution_tabular.insert(self._ipc_stable_neo_hookean)
 
                     # Apply volumetric material for FEM
                     moduli = ElasticModuli.youngs_poisson(entity.material.E, entity.material.nu)
-                    self._ipc_stk.apply_to(mesh, moduli, mass_density=entity.material.rho)
+                    self._ipc_stable_neo_hookean.apply_to(mesh, moduli, mass_density=entity.material.rho)
 
                 # ---- Apply subscene and metadata ----
                 meta_attrs = mesh.meta()
@@ -364,18 +482,22 @@ class IPCCoupler(RBC):
                 # ---- Create IPC object and geometry slot ----
                 fem_obj.geometries().create(mesh)
 
-    def _add_rigid_geoms_to_ipc(self) -> None:
-        """Add rigid geoms to the IPC scene as ABD objects, merging geoms by link."""
+    def _add_rigid_geoms_to_ipc(self, links_pos: np.ndarray, links_quat: np.ndarray) -> None:
+        """Add rigid geoms to the IPC scene as ABD objects, merging geoms by link.
+
+        'links_pos' and 'links_quat' are the poses of the rigid links in the neutral configuration, one row per
+        environment.
+        """
         assert gs.logger is not None
 
         gs.logger.debug(f"Registered entity coupling types: {set(self._coup_type_by_entity.values())}")
 
         # ========== Pre-compute link groups (env-independent) ==========
         # Group links by fixed-joint merge target, matching mjcf.py behavior where geoms from fixed-joint children are
-        # merged into the parent body's mesh.
-        target_groups: dict["RigidLink", list["RigidLink"]] = {}  # target_link_idx -> [source_link_idx, ...]
+        # merged into the parent link's mesh.
+        target_groups: dict["RigidLink", list["RigidLink"]] = {}  # target_link -> [source_link, ...]
         merge_transforms: dict["RigidLink", tuple[np.ndarray, np.ndarray]] = {
-            # source_link_idx -> (R, t) relative to target frame
+            # source_link -> (pos, quat) relative to target frame
         }
         for link in self.rigid_solver.links:
             entity = link.entity
@@ -398,10 +520,7 @@ class IPCCoupler(RBC):
                 gs.logger.debug(f"Fixed-merge: link {link.idx} ({link.name}) -> {target_link.idx} ({target_link.name})")
 
         # ========== Process each environment ==========
-        links_pos = qd_to_numpy(self.rigid_solver.dyn_state.links.pos, transpose=True)
-        links_quat = qd_to_numpy(self.rigid_solver.dyn_state.links.quat, transpose=True)
-
-        for env_idx in range(self.sim._B):
+        for env_idx in range(self.n_envs_):
             for target_link, source_links in target_groups.items():
                 entity = target_link.entity
                 entity_coup_type = self._coup_type_by_entity[entity]
@@ -422,19 +541,19 @@ class IPCCoupler(RBC):
                             normal = gu.transform_by_quat(local_normal, geom.init_quat)
                             normal = normal / np.linalg.norm(normal)
                             height = np.dot(geom.init_pos, normal)
-                            plane_geom = uipc.geometry.ground(height, normal)
+                            plane_geo = uipc.geometry.ground(height, normal)
 
                             if entity not in self._ipc_ground_contacts:
                                 plane_contact = self._ipc_contact_tabular.create(f"ground_contact_{i_e}")
                                 self._ipc_ground_contacts[entity] = plane_contact
-                            self._ipc_ground_contacts[entity].apply_to(plane_geom)
+                            self._ipc_ground_contacts[entity].apply_to(plane_geo)
 
                             plane_obj = self._ipc_objects.create(f"rigid_plane_{geom.idx}_{env_idx}")
 
-                            if self.sim.n_envs > 0:
-                                self._ipc_subscenes[env_idx].apply_to(plane_geom)
+                            if self.n_envs > 0:
+                                self._ipc_subscenes[env_idx].apply_to(plane_geo)
 
-                            plane_obj.geometries().create(plane_geom)
+                            plane_obj.geometries().create(plane_geo)
                         elif geom.n_verts:
                             # Apply geom transform to vertices
                             geom_verts = gu.transform_by_trans_quat(geom.init_verts, geom.init_pos, geom.init_quat)
@@ -457,11 +576,11 @@ class IPCCoupler(RBC):
                     continue
 
                 # ---- Merge meshes and apply world transform ----
-                rigid_link_geom = meshes[0] if len(meshes) == 1 else uipc.geometry.merge(meshes)
-                uipc.geometry.label_surface(rigid_link_geom)
+                rigid_link_geo = meshes[0] if len(meshes) == 1 else uipc.geometry.merge(meshes)
+                uipc.geometry.label_surface(rigid_link_geo)
 
                 link_T = gu.trans_quat_to_T(links_pos[env_idx, target_link.idx], links_quat[env_idx, target_link.idx])
-                trans_view = uipc.view(rigid_link_geom.transforms())
+                trans_view = uipc.view(rigid_link_geo.transforms())
                 trans_view[0] = link_T
 
                 # ---- Determine coupling behavior ----
@@ -479,17 +598,17 @@ class IPCCoupler(RBC):
                 # ---- Apply constitutions ----
                 abd_obj = self._ipc_objects.create(f"rigid_link_{target_link.idx}_{env_idx}")
 
-                if self.sim.n_envs > 0:
-                    self._ipc_subscenes[env_idx].apply_to(rigid_link_geom)
+                if self.n_envs > 0:
+                    self._ipc_subscenes[env_idx].apply_to(rigid_link_geo)
 
                 # Apply per-entity contact element or no-collision marker
                 if self._coupling_collision_settings.get(entity, {}).get(target_link, True):
                     if entity not in self._ipc_abd_contacts:
                         abd_contact = self._ipc_contact_tabular.create(f"abd_contact_{i_e}")
                         self._ipc_abd_contacts[entity] = abd_contact
-                    self._ipc_abd_contacts[entity].apply_to(rigid_link_geom)
+                    self._ipc_abd_contacts[entity].apply_to(rigid_link_geo)
                 else:
-                    self._ipc_no_collision_contact.apply_to(rigid_link_geom)
+                    self._ipc_no_collision_contact.apply_to(rigid_link_geo)
 
                 # Apply ABD constitution
                 if self._ipc_abd is None:
@@ -498,68 +617,66 @@ class IPCCoupler(RBC):
 
                 rho = entity.material.rho
                 if rho is None:
-                    if entity.solver._enable_mujoco_compatibility:
+                    if self.rigid_solver.options.enable_mujoco_compatibility:
                         rho = RHO_MUJOCO
                     else:
-                        rho = RHO_ROBOT if target_link._is_robot else RHO_OBJECT
-                self._ipc_abd.apply_to(rigid_link_geom, kappa=ABD_KAPPA * uipc.unit.MPa, mass_density=rho)
+                        rho = RHO_ROBOT if target_link.desc.is_robot else RHO_OBJECT
+                self._ipc_abd.apply_to(rigid_link_geo, kappa=ABD_KAPPA * uipc.unit.MPa, mass_density=rho)
 
                 # Apply SoftTransformConstraint and animator for coupled links
                 if is_soft_constraint_target:
-                    if self._ipc_stc is None:
-                        self._ipc_stc = SoftTransformConstraint()
-                        self._ipc_constitution_tabular.insert(self._ipc_stc)
+                    if self._ipc_soft_transform_constraint is None:
+                        self._ipc_soft_transform_constraint = SoftTransformConstraint()
+                        self._ipc_constitution_tabular.insert(self._ipc_soft_transform_constraint)
 
                     constraint_strength = np.array(
                         [self.options.constraint_strength_translation, self.options.constraint_strength_rotation],
                         dtype=np.float64,
                     )
-                    self._ipc_stc.apply_to(rigid_link_geom, constraint_strength)
+                    self._ipc_soft_transform_constraint.apply_to(rigid_link_geo, constraint_strength)
                     self._ipc_animator.insert(
                         abd_obj, partial(_animate_rigid_link, weakref.ref(self), target_link, env_idx)
                     )
 
                 # ---- Set geometry attributes ----
                 # external_kinetic: 1 = driven by rigid solver, 0 = IPC-only or IPC-driven free base
-                external_kinetic_attr = rigid_link_geom.instances().find(uipc.builtin.external_kinetic)
+                external_kinetic_attr = rigid_link_geo.instances().find(uipc.builtin.external_kinetic)
                 uipc.view(external_kinetic_attr)[:] = int(not is_free_base_ipc_driven and not is_ipc_only)
 
-                is_fixed_attr = rigid_link_geom.instances().find(uipc.builtin.is_fixed)
+                is_fixed_attr = rigid_link_geo.instances().find(uipc.builtin.is_fixed)
                 uipc.view(is_fixed_attr)[:] = int(target_link.is_fixed)
 
                 # For external_articulation, store reference DOF for articulation constraint sync
                 if entity_coup_type == COUPLING_TYPE.EXTERNAL_ARTICULATION and self.options.enable_rigid_dofs_sync:
-                    ref_dof_prev_attr = rigid_link_geom.instances().create("ref_dof_prev", uipc.Vector12.Zero())
+                    ref_dof_prev_attr = rigid_link_geo.instances().create("ref_dof_prev", uipc.Vector12.Zero())
                     uipc.view(ref_dof_prev_attr)[:] = uipc.geometry.affine_body.transform_to_q(link_T)
 
                 # set metadata attributes
-                meta_attrs = rigid_link_geom.meta()
+                meta_attrs = rigid_link_geo.meta()
                 meta_attrs.create("solver_type", "rigid")
                 meta_attrs.create("link_idx", str(target_link.idx))
                 meta_attrs.create("env_idx", str(env_idx))
 
                 # ---- Create IPC object and geometry slot ----
-                abd_geom_slot, _ = abd_obj.geometries().create(rigid_link_geom)
+                abd_geo_slot, _ = abd_obj.geometries().create(rigid_link_geo)
 
                 # ---- Store slot mappings ----
-                self._abd_slots_by_link.setdefault(target_link, []).append(abd_geom_slot)
+                self._abd_slots_by_link.setdefault(target_link, []).append(abd_geo_slot)
 
-    def _add_articulation_entities_to_ipc(self) -> None:
+    def _add_articulation_entities_to_ipc(self, joints_xanchor: np.ndarray, joints_xaxis: np.ndarray) -> None:
         """
         Add articulated robot entities to IPC using ExternalArticulationConstraint.
 
-        This enables joint-level coupling between Genesis and IPC.
+        This enables joint-level coupling between Genesis and IPC. 'joints_xanchor' and 'joints_xaxis' are the world
+        anchors and axes of the rigid joints in the neutral configuration, one row per environment.
         """
         assert gs.logger is not None
 
         if COUPLING_TYPE.EXTERNAL_ARTICULATION not in self._coup_type_by_entity.values():
             return
 
-        self._ipc_eac = ExternalArticulationConstraint()
-        self._ipc_constitution_tabular.insert(self._ipc_eac)
-
-        joints_xaxis = qd_to_numpy(self.rigid_solver.dyn_state.joints.xaxis, transpose=True)
-        joints_xanchor = qd_to_numpy(self.rigid_solver.dyn_state.joints.xanchor, transpose=True)
+        self._ipc_articulation = ExternalArticulationConstraint()
+        self._ipc_constitution_tabular.insert(self._ipc_articulation)
 
         # Process each rigid entity with external_articulation coupling type
         for i_e, entity in enumerate(cast(list["RigidEntity"], self.rigid_solver.entities)):
@@ -596,9 +713,9 @@ class IPCCoupler(RBC):
                 joints.append((joint, joint_constitution, reverse_verts, parent_link, child_link))
 
             # ---- Create joint geometries per environment ----
-            articulation_geom_slots: list[GeometrySlot] = []
-            for env_idx in range(self.sim._B):
-                joint_geom_slots: list[GeometrySlot] = []
+            articulation_geo_slots: list[GeometrySlot] = []
+            for env_idx in range(self.n_envs_):
+                joint_geo_slots: list[GeometrySlot] = []
                 for joint, joint_constitution, reverse_verts, parent_link, child_link in joints:
                     joint_axis = joints_xaxis[env_idx, joint.idx]
                     joint_pos = joints_xanchor[env_idx, joint.idx]
@@ -607,43 +724,43 @@ class IPCCoupler(RBC):
                     v2 = joint_pos + 0.5 * joint_axis
                     vertices = np.array([v2, v1] if reverse_verts else [v1, v2], dtype=np.float64)
                     edges = np.array([[0, 1]], dtype=np.int32)
-                    joint_geom = uipc.geometry.linemesh(vertices, edges)
-                    if self.sim.n_envs > 0:
-                        self._ipc_subscenes[env_idx].apply_to(joint_geom)
+                    joint_geo = uipc.geometry.linemesh(vertices, edges)
+                    if self.n_envs > 0:
+                        self._ipc_subscenes[env_idx].apply_to(joint_geo)
 
                     parent_abd_slot = self._abd_slots_by_link[parent_link][env_idx]
                     child_abd_slot = self._abd_slots_by_link[child_link][env_idx]
                     joint_constitution().apply_to(
-                        joint_geom, [parent_abd_slot], [0], [child_abd_slot], [0], [JOINT_STRENGTH_RATIO]
+                        joint_geo, [parent_abd_slot], [0], [child_abd_slot], [0], [JOINT_STRENGTH_RATIO]
                     )
 
                     joint_obj = self._ipc_objects.create(f"joint_{joint.idx}_{env_idx}")
-                    joint_geom_slot, _ = joint_obj.geometries().create(joint_geom)
-                    joint_geom_slots.append(joint_geom_slot)
+                    joint_geo_slot, _ = joint_obj.geometries().create(joint_geo)
+                    joint_geo_slots.append(joint_geo_slot)
 
-                articulation_geom = self._ipc_eac.create_geometry(joint_geom_slots, [0] * len(joint_geom_slots))
-                if self.sim.n_envs > 0:
-                    self._ipc_subscenes[env_idx].apply_to(articulation_geom)
+                articulation_geo = self._ipc_articulation.create_geometry(joint_geo_slots, [0] * len(joint_geo_slots))
+                if self.n_envs > 0:
+                    self._ipc_subscenes[env_idx].apply_to(articulation_geo)
 
-                mass_attr = articulation_geom["joint_joint"].find("mass")
+                mass_attr = articulation_geo["joint_joint"].find("mass")
                 uipc.view(mass_attr).flat[:] = mass_matrix
 
                 articulation_obj = self._ipc_objects.create(f"articulation_entity_{i_e}_{env_idx}")
-                articulation_geom_slot, _ = articulation_obj.geometries().create(articulation_geom)
-                articulation_geom_slots.append(articulation_geom_slot)
+                articulation_geo_slot, _ = articulation_obj.geometries().create(articulation_geo)
+                articulation_geo_slots.append(articulation_geo_slot)
 
             # Store articulation data
             self._articulation_data_by_entity[entity] = ArticulatedEntityData(
                 joints_child_link=[j.link for j, *_ in joints],
                 joints_q_idx_local=[j.qs_idx_local[0] for j, *_ in joints],
-                articulation_slots=articulation_geom_slots,
-                ref_dof_prev=np.zeros((self.sim._B, entity.n_qs), dtype=np.float64),
-                qpos_stored=np.zeros((self.sim._B, entity.n_qs), dtype=np.float64),
-                qpos_current=np.zeros((self.sim._B, entity.n_qs), dtype=np.float64),
-                qpos_new=np.zeros((self.sim._B, entity.n_qs), dtype=np.float64),
-                delta_theta_tilde=np.zeros((self.sim._B, len(joints)), dtype=np.float64),
-                delta_theta_ipc=np.zeros((self.sim._B, len(joints)), dtype=np.float64),
-                prev_links_transform=[[None for _ in range(self.sim._B)] for _ in joints],
+                articulation_slots=articulation_geo_slots,
+                ref_dof_prev=np.zeros((self.n_envs_, entity.n_qs), dtype=np.float64),
+                qpos_stored=np.zeros((self.n_envs_, entity.n_qs), dtype=np.float64),
+                qpos_current=np.zeros((self.n_envs_, entity.n_qs), dtype=np.float64),
+                qpos_next=np.zeros((self.n_envs_, entity.n_qs), dtype=np.float64),
+                delta_theta_tilde=np.zeros((self.n_envs_, len(joints)), dtype=np.float64),
+                delta_theta_ipc=np.zeros((self.n_envs_, len(joints)), dtype=np.float64),
+                prev_links_transform=[[None for _ in range(self.n_envs_)] for _ in joints],
             )
 
             # Add to cache list if non-fixed base for '_retrieve_rigid_states' in couple()
@@ -722,17 +839,17 @@ class IPCCoupler(RBC):
         body_count = self._abd_state_feature.body_count()
 
         # Verify the count matches IPC's ABD body count
-        if body_count != n_abd_links * self.sim._B:
+        if body_count != n_abd_links * self.n_envs_:
             gs.raise_exception(f"ABD body count mismatch: got {body_count}.")
 
         # Pre-allocate rigid link transform
         for link in abd_links:
-            self._abd_transforms_by_link[link] = [np.eye(4, dtype=gs.np_float) for _ in range(self.sim._B)]
+            self._abd_transforms_by_link[link] = [np.eye(4, dtype=gs.np_float) for _ in range(self.n_envs_)]
 
         # Create state geometry for batch data transfer
-        self._abd_state_geom = self._abd_state_feature.create_geometry()
-        self._abd_state_geom.instances().create(uipc.builtin.transform, np.eye(4, dtype=np.float64))
-        self._abd_state_geom.instances().create(uipc.builtin.velocity, np.zeros((4, 4), dtype=np.float64))
+        self._abd_state_geo = self._abd_state_feature.create_geometry()
+        self._abd_state_geo.instances().create(uipc.builtin.transform, np.eye(4, dtype=np.float64))
+        self._abd_state_geo.instances().create(uipc.builtin.velocity, np.zeros((4, 4), dtype=np.float64))
 
         rigid_retrieve_entities = set(
             self._entities_by_coup_type.get(COUPLING_TYPE.TWO_WAY_SOFT_CONSTRAINT, [])
@@ -742,7 +859,7 @@ class IPCCoupler(RBC):
         self._abd_data_by_link = {
             link: [
                 ABDLinkEntry(transform=np.eye(4, dtype=gs.np_float), velocity=np.zeros((4, 4), dtype=gs.np_float))
-                for _ in range(self.sim._B)
+                for _ in range(self.n_envs_)
             ]
             for link in abd_links
             if link.entity in rigid_retrieve_entities
@@ -751,10 +868,10 @@ class IPCCoupler(RBC):
         # Pre-allocate coupling data
         coupling_links = list(self._abd_data_by_link.keys())
         abd_body_idx_by_link = {
-            link: [env_idx * n_abd_links + abd_links.index(link) for env_idx in range(self.sim._B)]
+            link: [env_idx * n_abd_links + abd_links.index(link) for env_idx in range(self.n_envs_)]
             for link in coupling_links
         }
-        self._coupling_data = IPCCouplingData(coupling_links, abd_body_idx_by_link, self.sim._B)
+        self._coupling_data = IPCCouplingData(coupling_links, abd_body_idx_by_link, self.n_envs_)
 
         gs.logger.debug(f"IPC coupling data created: {len(coupling_links)} links.")
 
@@ -776,18 +893,18 @@ class IPCCoupler(RBC):
     # Section 2: Core implementation
     # ============================================================
 
-    def preprocess(self, f):
+    def preprocess(self):
         """Preprocessing step before coupling"""
         pass
 
-    def couple(self, f):
+    def couple(self):
         """
         Execute IPC coupling step with per-entity coupling types.
 
         This unified coupling flow handles all entity types:
         - 'two_way_soft_constraint': Uses Animator + SoftTransformConstraint
         - 'external_articulation': Uses ExternalArticulationConstraint at joint level
-        - 'ipc_only': One-way coupling, IPC controls rigid body transforms
+        - 'ipc_only': One-way coupling, IPC controls rigid link transforms
 
         Flow:
         1. Store Genesis rigid states (common)
@@ -825,11 +942,6 @@ class IPCCoupler(RBC):
             ps.frame_tick()
             self._ipc_gui.update()
 
-    def couple_grad(self, f):
-        """Gradient computation for coupling"""
-        # IPC doesn't support gradients yet
-        pass
-
     def reset(self, envs_idx=None):
         """Reset coupling state"""
         assert gs.logger is not None
@@ -863,8 +975,8 @@ class IPCCoupler(RBC):
     # ============================================================
 
     def _apply_base_link_velocity_from_ipc(self, entity):
-        envs_vel = np.empty((self.sim._B, 6), dtype=gs.np_float)
-        for env_idx in range(self.sim._B):
+        envs_vel = np.empty((self.n_envs_, 6), dtype=gs.np_float)
+        for env_idx in range(self.n_envs_):
             abd_entry = self._abd_data_by_link[entity.base_link][env_idx]
             envs_vel[env_idx, :3] = abd_entry.velocity[:3, 3]
 
@@ -877,9 +989,8 @@ class IPCCoupler(RBC):
             )
 
         self.rigid_solver.set_dofs_velocity(
-            envs_vel if self.sim.n_envs > 0 else envs_vel[0],
+            envs_vel if self.n_envs > 0 else envs_vel[0],
             dofs_idx=slice(entity.dof_start, entity.dof_start + 6),
-            skip_forward=True,
         )
 
     def _pre_advance_external_articulation(self):
@@ -892,39 +1003,42 @@ class IPCCoupler(RBC):
 
         mass_matrix = qd_to_numpy(self.rigid_solver.mass_mat, transpose=True)
 
-        for entity, ad in self._articulation_data_by_entity.items():
+        for entity, articulation_data in self._articulation_data_by_entity.items():
             # Copy stored qpos to articulation_data.qpos_current
-            ad.qpos_current[:] = ad.qpos_stored
+            articulation_data.qpos_current[:] = articulation_data.qpos_stored
 
             # Compute delta_theta_tilde = qpos_current - ref_dof_prev (per joint)
-            ad.delta_theta_tilde[:] = (
-                ad.qpos_current[..., ad.joints_q_idx_local] - ad.ref_dof_prev[..., ad.joints_q_idx_local]
+            articulation_data.delta_theta_tilde[:] = (
+                articulation_data.qpos_current[..., articulation_data.joints_q_idx_local]
+                - articulation_data.ref_dof_prev[..., articulation_data.joints_q_idx_local]
             )
 
             # Update IPC geometry for each articulated entity
-            for env_idx in range(self.sim._B):
-                articulation_slot = ad.articulation_slots[env_idx]
-                articulation_geom = articulation_slot.geometry()
+            for env_idx in range(self.n_envs_):
+                articulation_slot = articulation_data.articulation_slots[env_idx]
+                articulation_geo = articulation_slot.geometry()
 
                 # Update ref_dof_prev on all ABD instances
                 if self.options.enable_rigid_dofs_sync:
-                    for child_link, prev_link_transform in zip(ad.joints_child_link, ad.prev_links_transform):
+                    for child_link, prev_link_transform in zip(
+                        articulation_data.joints_child_link, articulation_data.prev_links_transform
+                    ):
                         link_transform = prev_link_transform[env_idx]
                         if link_transform is None:
                             link_transform = self._abd_transforms_by_link[child_link][env_idx]
 
-                        abd_geom_slot = self._abd_slots_by_link[child_link][env_idx]
-                        abd_geom = abd_geom_slot.geometry()
-                        ref_dof_prev_attr = abd_geom.instances().find("ref_dof_prev")
+                        abd_geo_slot = self._abd_slots_by_link[child_link][env_idx]
+                        abd_geo = abd_geo_slot.geometry()
+                        ref_dof_prev_attr = abd_geo.instances().find("ref_dof_prev")
                         uipc.view(ref_dof_prev_attr)[:] = uipc.geometry.affine_body.transform_to_q(link_transform)
 
                 # Set delta_theta_tilde to IPC geometry
-                delta_theta_tilde_attr = articulation_geom["joint"].find("delta_theta_tilde")
-                uipc.view(delta_theta_tilde_attr)[:] = ad.delta_theta_tilde[env_idx]
+                delta_theta_tilde_attr = articulation_geo["joint"].find("delta_theta_tilde")
+                uipc.view(delta_theta_tilde_attr)[:] = articulation_data.delta_theta_tilde[env_idx]
 
                 # Extract and transfer mass matrix from Genesis to IPC
                 dofs_idx = slice(entity.dof_start, entity.dof_end)
-                mass_matrix_attr = articulation_geom["joint_joint"].find("mass")
+                mass_matrix_attr = articulation_geo["joint_joint"].find("mass")
                 uipc.view(mass_matrix_attr).flat[:] = mass_matrix[env_idx, dofs_idx, dofs_idx]
 
     def _post_advance_external_articulation(self):
@@ -935,29 +1049,28 @@ class IPCCoupler(RBC):
         if COUPLING_TYPE.EXTERNAL_ARTICULATION not in self._entities_by_coup_type:
             return
 
-        for entity, ad in self._articulation_data_by_entity.items():
+        for entity, articulation_data in self._articulation_data_by_entity.items():
             # Read 'delta_theta_ipc' from IPC
-            for env_idx in range(self.sim._B):
-                scene_art_geom = ad.articulation_slots[env_idx].geometry()
-                delta_theta_attr = scene_art_geom["joint"].find("delta_theta")
-                ad.delta_theta_ipc[env_idx] = delta_theta_attr.view()
+            for env_idx in range(self.n_envs_):
+                articulation_geo = articulation_data.articulation_slots[env_idx].geometry()
+                delta_theta_attr = articulation_geo["joint"].find("delta_theta")
+                articulation_data.delta_theta_ipc[env_idx] = delta_theta_attr.view()
 
-            # Compute qpos_new: copy ref_dof_prev then scatter joint deltas
-            ad.qpos_new[:] = ad.ref_dof_prev
-            ad.qpos_new[..., ad.joints_q_idx_local] += ad.delta_theta_ipc
+            # Compute qpos_next: copy ref_dof_prev then scatter joint deltas
+            articulation_data.qpos_next[:] = articulation_data.ref_dof_prev
+            articulation_data.qpos_next[..., articulation_data.joints_q_idx_local] += articulation_data.delta_theta_ipc
 
             # Set qpos for all DOFs.
             # For non-fixed base robots, apply base link transform from IPC.
-            qpos_new = ad.qpos_new.astype(dtype=gs.np_float, copy=(not entity.base_link.is_fixed))
+            qpos_next = articulation_data.qpos_next.astype(dtype=gs.np_float, copy=(not entity.base_link.is_fixed))
             if not entity.base_link.is_fixed:
                 abd_entry = self._abd_data_by_link[entity.base_link]
-                for env_idx in range(self.sim._B):
-                    qpos_new[env_idx, :3], qpos_new[env_idx, 3:7] = gu.T_to_trans_quat(abd_entry[env_idx].transform)
+                for env_idx in range(self.n_envs_):
+                    qpos_next[env_idx, :3], qpos_next[env_idx, 3:7] = gu.T_to_trans_quat(abd_entry[env_idx].transform)
 
             self.rigid_solver.set_qpos(
-                qpos_new if self.sim.n_envs > 0 else qpos_new[0],
+                qpos_next if self.n_envs > 0 else qpos_next[0],
                 qs_idx=slice(entity.q_start, entity.q_end),
-                skip_forward=False,
             )
 
             # Set base link velocities from IPC if available
@@ -965,11 +1078,13 @@ class IPCCoupler(RBC):
                 self._apply_base_link_velocity_from_ipc(entity)
 
             # Update ref_dof_prev for next timestep
-            ad.ref_dof_prev[:] = ad.qpos_new
+            articulation_data.ref_dof_prev[:] = articulation_data.qpos_next
 
             # Store current link transforms to prev_links_transform
-            for env_idx in range(self.sim._B):
-                for child_link, prev_link_transform in zip(ad.joints_child_link, ad.prev_links_transform):
+            for env_idx in range(self.n_envs_):
+                for child_link, prev_link_transform in zip(
+                    articulation_data.joints_child_link, articulation_data.prev_links_transform
+                ):
                     link_transform = self._abd_transforms_by_link[child_link][env_idx]
                     prev_link_transform[env_idx] = link_transform.copy()
 
@@ -982,26 +1097,23 @@ class IPCCoupler(RBC):
         if COUPLING_TYPE.IPC_ONLY not in self._entities_by_coup_type:
             return
 
-        envs_qpos = np.empty((self.sim._B, 7), dtype=gs.np_float)
+        envs_qpos = np.empty((self.n_envs_, 7), dtype=gs.np_float)
         for entity in self._entities_by_coup_type[COUPLING_TYPE.IPC_ONLY]:
             if entity.base_link.is_fixed:
                 continue
 
-            for env_idx in range(self.sim._B):
+            for env_idx in range(self.n_envs_):
                 abd_entry = self._abd_data_by_link[entity.base_link][env_idx]
                 envs_qpos[env_idx, :3], envs_qpos[env_idx, 3:7] = gu.T_to_trans_quat(abd_entry.transform)
 
             self.rigid_solver.set_qpos(
-                envs_qpos if self.sim.n_envs > 0 else envs_qpos[0],
+                envs_qpos if self.n_envs > 0 else envs_qpos[0],
                 qs_idx=slice(entity.q_start, entity.q_start + 7),
-                skip_forward=True,
             )
 
             # FIXME: It is currently necessary to enforce zero velocity to avoid double time integration by Rigid solver
             # self._apply_base_link_velocity_from_ipc(entity)
-            self.rigid_solver.set_dofs_velocity(
-                velocity=None, dofs_idx=slice(entity.dof_start, entity.dof_start + 6), skip_forward=True
-            )
+            self.rigid_solver.set_dofs_velocity(velocity=None, dofs_idx=slice(entity.dof_start, entity.dof_start + 6))
 
     def _retrieve_fem_states(self):
         # IPC world advance/retrieve is handled at Scene level
@@ -1015,16 +1127,16 @@ class IPCCoupler(RBC):
 
         # Collect FEM and cloth geometries using metadata
         fem_positions_by_entity: dict["FEMEntity", list[np.ndarray]] = {
-            entity: [np.array([]) for _ in range(self.sim._B)] for entity in self.fem_solver.entities
+            entity: [np.array([]) for _ in range(self.n_envs_)] for entity in self.fem_solver.entities
         }
-        for fem_geom_slot in visitor.geometries():
-            if not isinstance(fem_geom_slot, SimplicialComplexSlot):
+        for fem_geo_slot in visitor.geometries():
+            if not isinstance(fem_geo_slot, SimplicialComplexSlot):
                 continue
 
-            fem_geom = fem_geom_slot.geometry()
-            if fem_geom.dim() not in (2, 3):
+            fem_geo = fem_geo_slot.geometry()
+            if fem_geo.dim() not in (2, 3):
                 continue
-            meta = read_ipc_geometry_metadata(fem_geom)
+            meta = read_ipc_geometry_metadata(fem_geo)
             if meta is None:
                 continue
             solver_type, env_idx, i_e = meta
@@ -1032,13 +1144,13 @@ class IPCCoupler(RBC):
                 continue
 
             entity = cast("FEMEntity", self.fem_solver.entities[i_e])
-            (transformed_geom,) = uipc.geometry.apply_transform(fem_geom)
-            fem_positions_by_entity[entity][env_idx] = transformed_geom.positions().view().reshape(-1, 3)
+            (transformed_geo,) = uipc.geometry.apply_transform(fem_geo)
+            fem_positions_by_entity[entity][env_idx] = transformed_geo.positions().view().reshape(-1, 3)
 
         # Update FEM entities using filtered geometries
-        for entity, geom_positions in fem_positions_by_entity.items():
-            geom_positions = np.stack(geom_positions, axis=0, dtype=gs.np_float)
-            entity.set_pos(0, geom_positions)
+        for entity, verts_pos in fem_positions_by_entity.items():
+            verts_pos = np.stack(verts_pos, axis=0, dtype=gs.np_float)
+            entity.set_verts_pos(verts_pos if self.n_envs > 0 else verts_pos[0])
 
     def _retrieve_rigid_states(self):
         """
@@ -1051,15 +1163,15 @@ class IPCCoupler(RBC):
             return
 
         # Single batch copy of ALL ABD states from IPC
-        assert self._abd_state_geom is not None
-        self._abd_state_feature.copy_to(self._abd_state_geom)
+        assert self._abd_state_geo is not None
+        self._abd_state_feature.copy_to(self._abd_state_geo)
 
         # Get all transforms at once (array view)
-        trans_attr = self._abd_state_geom.instances().find(uipc.builtin.transform)
+        trans_attr = self._abd_state_geo.instances().find(uipc.builtin.transform)
         transforms = trans_attr.view()  # Shape: (num_bodies, 4, 4)
 
         # Get velocities (4x4 matrix representing transform derivative)
-        vel_attr = self._abd_state_geom.instances().find(uipc.builtin.velocity)
+        vel_attr = self._abd_state_geo.instances().find(uipc.builtin.velocity)
         velocities = vel_attr.view()  # Shape: (num_bodies, 4, 4)
 
         assert self._coupling_data is not None
@@ -1073,7 +1185,7 @@ class IPCCoupler(RBC):
 
     def _store_gs_rigid_states(self):
         """
-        Store current Genesis rigid body states before IPC advance.
+        Store current Genesis rigid link states before IPC advance.
 
         These stored states will be used by:
         1. Animator: to set aim_transform for IPC soft constraints
@@ -1094,12 +1206,12 @@ class IPCCoupler(RBC):
         links_quat = qd_to_numpy(self.rigid_solver.dyn_state.links.quat, transpose=True)
         links_transform = cast(np.ndarray, gu.trans_quat_to_T(links_pos, links_quat))
         for link, transforms in self._abd_transforms_by_link.items():
-            for env_idx in range(self.sim._B):
+            for env_idx in range(self.n_envs_):
                 transforms[env_idx][:] = links_transform[env_idx, link.idx]
 
     def _apply_abd_coupling_forces(self):
         """
-        Apply coupling forces from IPC ABD constraint to Genesis rigid bodies.
+        Apply coupling forces from IPC ABD constraint to Genesis rigid links.
 
         Data has already been populated in data by _retrieve_rigid_states, so this function computes forces and applies
         the results.
@@ -1133,13 +1245,9 @@ class IPCCoupler(RBC):
                 "the simulation timestep."
             )
 
-        self.rigid_solver.apply_links_external_force(
-            self._coupling_data.out_forces if self.sim.n_envs > 0 else self._coupling_data.out_forces[0],
-            links_idx=self._coupling_data.links_idx,
-            local=False,
-        )
-        self.rigid_solver.apply_links_external_torque(
-            self._coupling_data.out_torques if self.sim.n_envs > 0 else self._coupling_data.out_torques[0],
-            links_idx=self._coupling_data.links_idx,
-            local=False,
+        kernel_add_links_coupling_wrench(
+            self._coupling_data.links_idx,
+            self._coupling_data.out_forces,
+            self._coupling_data.out_torques,
+            self.rigid_solver.dyn_state.links,
         )

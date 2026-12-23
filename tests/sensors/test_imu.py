@@ -5,12 +5,12 @@ import torch
 import genesis as gs
 import genesis.utils.geom as gu
 
-from ..utils import assert_allclose, assert_equal
+from ..utils.assertions import assert_allclose, assert_equal
 
 
 @pytest.mark.required
 @pytest.mark.parametrize("n_envs", [0, 2])
-def test_sensor(show_viewer, tol, n_envs):
+def test_sensor(free_box, show_viewer, tol, n_envs):
     GRAVITY = -10.0
     DT = 1e-2
     BIAS = (0.1, 0.2, 0.3)
@@ -32,28 +32,35 @@ def test_sensor(show_viewer, tol, n_envs):
     scene.add_entity(gs.morphs.Plane())
 
     box = scene.add_entity(
-        morph=gs.morphs.Box(
-            size=(0.1, 0.1, 0.1),
+        gs.morphs.MJCF(
+            file=free_box((0.05, 0.05, 0.05), 600),
             pos=(0.0, 0.0, 0.2),
+            align=False,
+            default_armature=0.0,
         ),
     )
 
-    imu = scene.add_sensor(
+    imu = box.add_sensor(
         gs.sensors.IMU(
-            entity_idx=box.idx,
             magnetic_field=MAG_FIELD,
         )
     )
-    imu_delayed = scene.add_sensor(
+    imu_delayed = box.add_sensor(
         gs.sensors.IMU(
-            entity_idx=box.idx,
             delay=DT * DELAY_STEPS,
             magnetic_field=MAG_FIELD,
         )
     )
-    imu_noisy = scene.add_sensor(
+    imu_coupled = box.add_sensor(
         gs.sensors.IMU(
-            entity_idx=box.idx,
+            acc_cross_axis_coupling=0.1,
+            gyro_cross_axis_coupling=0.1,
+            mag_cross_axis_coupling=0.1,
+            magnetic_field=MAG_FIELD,
+        )
+    )
+    imu_noisy = box.add_sensor(
+        gs.sensors.IMU(
             acc_cross_axis_coupling=0.01,
             gyro_cross_axis_coupling=(0.02, 0.03, 0.04),
             mag_cross_axis_coupling=0.01,
@@ -85,7 +92,7 @@ def test_sensor(show_viewer, tol, n_envs):
     assert_allclose(imu_noisy.read().mag, MAG_FIELD, tol=1e-1)
 
     # shift COM to induce angular velocity
-    box.set_COM_shift([0.05, 0.05, 0.05])
+    box.set_links_COM([0.05, 0.05, 0.05])
 
     # update noise and bias for accelerometer, gyroscope and magnetometer
     imu_noisy.set_noise((0.01, 0.01, 0.01, 0.02, 0.02, 0.02, 0.05, 0.05, 0.05))
@@ -124,13 +131,30 @@ def test_sensor(show_viewer, tol, n_envs):
     with np.testing.assert_raises(AssertionError, msg="Angular velocity should not be zero due to COM shift"):
         assert_allclose(imu.read_ground_truth().ang_vel, 0.0, tol=tol)
 
+    for data, data_coupled in zip(imu.read(), imu_coupled.read()):
+        assert_allclose(data_coupled - data, 0.1 * (data.sum(dim=-1, keepdim=True) - data), tol=tol)
+
+    envs_idx = [0] if n_envs else None
+    imu_coupled.set_acc_cross_axis_coupling(cross_axis_coupling=0.2, envs_idx=envs_idx)
+    imu_coupled.set_gyro_cross_axis_coupling(cross_axis_coupling=np.array(0.2), envs_idx=envs_idx)
+    imu_coupled.set_mag_cross_axis_coupling(
+        cross_axis_coupling=torch.full((3,), 0.2, dtype=gs.tc_float, device=gs.device), envs_idx=envs_idx
+    )
+    with pytest.raises(gs.GenesisException):
+        imu_coupled.set_acc_cross_axis_coupling(cross_axis_coupling=(0.2, 0.2))
+    scene.step()
+    coupling = torch.full((max(n_envs, 1), 1), 0.1, dtype=gs.tc_float, device=gs.device)
+    coupling[0] = 0.2
+    for data, data_coupled in zip(imu.read(), imu_coupled.read()):
+        assert_allclose(data_coupled - data, coupling * (data.sum(dim=-1, keepdim=True) - data), tol=tol)
+
     with np.testing.assert_raises(AssertionError, msg="Delayed accl data should not be equal to the ground truth data"):
         assert_equal(imu_delayed.read().lin_acc - imu_delayed.read_ground_truth().lin_acc, 0.0)
 
     with np.testing.assert_raises(AssertionError, msg="Delayed mag data should not be equal to the ground truth data"):
         assert_equal(imu_delayed.read().mag - imu_delayed.read_ground_truth().mag, 0.0)
 
-    box.set_COM_shift((0.0, 0.0, 0.0))
+    box.set_links_COM([0.0, 0.0, 0.0])
     box.set_quat((0.0, 0.0, 0.0, 1.0))  # pi rotation around z-axis
 
     # wait for the box to be stationary on ground
@@ -171,15 +195,16 @@ def test_sensor(show_viewer, tol, n_envs):
     assert_allclose(imu.read().mag, MAG_FIELD, tol=tol)
 
 
-@pytest.mark.required
-@pytest.mark.parametrize("n_envs", [0, 2])
-def test_resolution_only_quantizes(show_viewer, n_envs):
+@pytest.mark.parametrize("n_envs", [0, pytest.param(2, marks=pytest.mark.required)])
+def test_lone_sensor_resolution_and_offset_setter(show_viewer, n_envs):
     # IMU with only `*_resolution` set (no other noise/delay) returns acceleration components quantized to that
-    # resolution.
+    # resolution. Being the only sensor of its class, this scene also covers the per-sensor metadata tables in the
+    # configuration where a single entry spans the whole batch.
+    GRAVITY = -10.0
     RESOLUTION = 0.5
     scene = gs.Scene(
         sim_options=gs.options.SimOptions(
-            gravity=(0.0, 0.0, -10.0),
+            gravity=(0.0, 0.0, GRAVITY),
         ),
         profiling_options=gs.options.ProfilingOptions(
             show_FPS=False,
@@ -187,24 +212,31 @@ def test_resolution_only_quantizes(show_viewer, n_envs):
         show_viewer=show_viewer,
     )
     scene.add_entity(
-        morph=gs.morphs.Plane(),
+        gs.morphs.Plane(),
     )
     box = scene.add_entity(
-        morph=gs.morphs.Box(
+        gs.morphs.Box(
             size=(0.1, 0.1, 0.1),
-            pos=(0.0, 0.0, 0.2),
+            pos=(0.0, 0.0, 0.05),
         ),
     )
-    imu = scene.add_sensor(
+    imu = box.add_sensor(
         gs.sensors.IMU(
-            entity_idx=box.idx,
             acc_resolution=RESOLUTION,
         ),
     )
     scene.build(n_envs=n_envs)
-    for _ in range(3):
+    # Step until the contact force balances gravity: a free-falling sensor reads zero, which quantizes trivially
+    for _ in range(8):
         scene.step()
 
     measured = imu.read().lin_acc
     remainders = (measured / RESOLUTION) - torch.round(measured / RESOLUTION)
     assert_allclose(remainders, 0.0, tol=gs.EPS)
+
+    # At rest the accelerometer measures proper acceleration, i.e. gravity reversed and expressed in the sensor frame,
+    # so rotating the sensor frame by 90 degrees about X moves it from +Z to +Y.
+    assert_allclose(imu.read().lin_acc, (0.0, 0.0, -GRAVITY), tol=RESOLUTION)
+    imu.set_quat_offset(gu.euler_to_quat((90.0, 0.0, 0.0)))
+    scene.step()
+    assert_allclose(imu.read().lin_acc, (0.0, -GRAVITY, 0.0), tol=RESOLUTION)

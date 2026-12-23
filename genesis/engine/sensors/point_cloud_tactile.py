@@ -1,25 +1,38 @@
+import dataclasses
 import math
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Callable, Final, NamedTuple, TypeVar
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Final, NamedTuple
 
 import numpy as np
-import quadrants as qd
 import torch
 
+import quadrants as qd
+
 import genesis as gs
-import genesis.utils.array_class as array_class
 import genesis.utils.geom as gu
 import genesis.utils.sdf as sdf
-from genesis.engine.bvh import STACK_SIZE as _BVH_STACK_SIZE
+from genesis.engine.bvh import func_aabb_intersects_aabb, func_bvh_traverse
+from genesis.engine.render_context import Points, Shape
+from genesis.engine.solvers.rigid.data import DynInfo, DynState
+from genesis.engine.state_change import StateChange, TrackableMixin
 from genesis.options.sensors import (
     ElastomerTaxel as ElastomerTaxelSensorOptions,
     ProximityTaxel as ProximityTaxelOptions,
 )
-from genesis.utils.misc import concat_with_tensor, make_tensor_field, tensor_to_array
+from genesis.utils.data import ENVS, Data, DataKind, Size, field
+from genesis.utils.misc import concat_with_tensor, make_tensor_field, qd_to_torch, tensor_to_array
 from genesis.utils.point_cloud import sample_mesh_point_cloud
-from genesis.utils.raycast_qd import closest_point_on_triangle, get_triangle_vertices, triangle_face_normal
+from genesis.utils.raycast_qd import CandidateGeoms, ClosestQuery, func_sphere_intersects_aabb
+from genesis.utils.sdf import SDFInfo
 
-from .base_sensor import RigidSensorMetadataMixin, RigidSensorMixin, SimpleSensor, SimpleSensorMetadata
+from .base_sensor import (
+    RigidSensorMetadataMixin,
+    RigidSensorMixin,
+    SimpleSensor,
+    SimpleSensorMetadata,
+    func_sensor_link_motion,
+    func_sensor_link_pose,
+)
 from .probe import (
     ProbeSensorMetadataMixin,
     ProbeSensorMixin,
@@ -30,10 +43,8 @@ from .probe import (
 )
 from .raycaster import RaycastContext
 from .tactile_shared import (
-    BVH_LEAF_SIZE,
-    BVH_STACK_SIZE,
     BVHMetadata,
-    ChunkedBVHData,
+    SensorTrees,
     ContactDepthQueryMetadataMixin,
     ContactDepthQuerySensorMixin,
     GridFFTConvMetadataMixin,
@@ -41,11 +52,8 @@ from .tactile_shared import (
     SpatialCrosstalkMixin,
     ViscoelasticHysteresisMetadataMixin,
     ViscoelasticHysteresisMixin,
-    build_static_chunk_bvh,
-    func_aabb_intersects_aabb,
-    func_sphere_intersects_aabb,
     func_vec3_at,
-    get_mesh_geom_chunks,
+    get_geoms_mesh,
     next_pow2,
     normalize_grid_probe_layout,
     register_grid_fft_sensor,
@@ -54,14 +62,11 @@ from .tactile_shared import (
 # Conservative cap for global-BVH closest-point walks in raycast mode. Points farther than this from every candidate
 # triangle map to depth = 0 (so the elastomer "out of contact" branch fires). Sized to cover realistic elastomer
 # penetrations -- bumping it widens BVH traversal cost but doesn't change correctness for in-contact probes.
-_ELASTOMER_RAYCAST_QUERY_DIST = 0.1
+_ELASTOMER_RAYCAST_QUERY_DIST_MAX = 0.1
 
 if TYPE_CHECKING:
     from genesis.options.sensors import SensorOptions
     from genesis.utils.ring_buffer import TensorRingBuffer
-    from genesis.vis.rasterizer_context import RasterizerContext
-
-    from .sensor_manager import SensorManager
 
 
 def _n_sample_points_per_link(n_sample_points: int | list | tuple, n_links: int) -> list[int]:
@@ -107,52 +112,31 @@ class GridFFTMeta(NamedTuple):
     elastomer_thickness: float = 0.0
 
 
-def _build_candidate_geom_mask(
-    B: int, n_sensors: int, n_geoms: int, geom_starts: torch.Tensor, geom_ns: torch.Tensor, geom_idx: torch.Tensor
-) -> torch.Tensor:
-    """
-    Build a ``(B, n_sensors, n_geoms)`` bool mask marking, per sensor, which scene geoms are candidates.
-
-    ``geom_idx`` is the flat per-sensor concatenation of candidate geom indices; ``geom_starts``/``geom_ns`` give
-    each sensor's slice into it. The mask is broadcast identically across all ``B`` environments.
-    """
-    mask = torch.zeros((B, n_sensors, n_geoms), dtype=gs.tc_bool, device=gs.device)
-    starts = tensor_to_array(geom_starts)
-    ns = tensor_to_array(geom_ns)
-    idx = tensor_to_array(geom_idx)
-    for i_s in range(n_sensors):
-        lo = int(starts[i_s])
-        hi = lo + int(ns[i_s])
-        if hi > lo:
-            mask[:, i_s, idx[lo:hi]] = True
-    return mask
-
-
 def _mesh_area(verts: np.ndarray, faces: np.ndarray) -> float:
     tris = verts[faces]
     cross = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
     return float(0.5 * np.linalg.norm(cross, axis=1).sum())
 
 
-def _split_count_by_area(n_total: int, geom_chunks: list[tuple[object, np.ndarray, np.ndarray]]) -> list[int]:
-    n_chunks = len(geom_chunks)
-    if n_chunks <= 0:
+def _split_count_by_area(n_total: int, geoms_mesh: list[tuple[object, np.ndarray, np.ndarray]]) -> list[int]:
+    n_geoms = len(geoms_mesh)
+    if n_geoms <= 0:
         return []
     if n_total <= 0:
-        return [0] * n_chunks
+        return [0] * n_geoms
 
-    areas = np.asarray([_mesh_area(verts, faces) for _, verts, faces in geom_chunks], dtype=gs.np_float)
+    areas = np.asarray([_mesh_area(verts, faces) for _, verts, faces in geoms_mesh], dtype=gs.np_float)
     if float(areas.sum()) <= gs.EPS:
         areas.fill(1.0)
 
-    if n_total < n_chunks:
-        counts = np.zeros(n_chunks, dtype=gs.np_int)
+    if n_total < n_geoms:
+        counts = np.zeros(n_geoms, dtype=gs.np_int)
         counts[np.argsort(-areas)[:n_total]] = 1
         return counts.tolist()
 
-    raw_extra = (n_total - n_chunks) * areas / float(areas.sum())
+    raw_extra = (n_total - n_geoms) * areas / float(areas.sum())
     extra = np.floor(raw_extra).astype(gs.np_int)
-    remainder = n_total - n_chunks - int(extra.sum())
+    remainder = n_total - n_geoms - int(extra.sum())
     if remainder > 0:
         extra[np.argsort(-(raw_extra - extra))[:remainder]] += 1
     return (extra + 1).tolist()
@@ -165,22 +149,22 @@ def _active_envs_mask_tensor(geom, batch_size: int) -> torch.Tensor:
 
 
 def _group_geoms_by_variant(
-    geom_chunks: list[tuple[object, np.ndarray, np.ndarray]], batch_size: int
+    geoms_mesh: list[tuple[object, np.ndarray, np.ndarray]], batch_size: int
 ) -> list[tuple[torch.Tensor, list[tuple[object, np.ndarray, np.ndarray]]]]:
     """
     Partition a link's geoms into heterogeneous-variant groups by ``active_envs_mask``.
 
     Geoms sharing a mask are one variant; ``None`` masks (homogeneous) collapse into a single all-True group.
-    Returns ``[(mask, geom_chunks_for_variant), ...]`` preserving the original geom order within each group.
+    Returns ``[(mask, geoms_mesh_of_variant), ...]`` preserving the original geom order within each group.
     """
     groups: dict[bytes, tuple[torch.Tensor, list[tuple[object, np.ndarray, np.ndarray]]]] = {}
-    for chunk in geom_chunks:
-        geom = chunk[0]
+    for geom_mesh in geoms_mesh:
+        geom = geom_mesh[0]
         mask = _active_envs_mask_tensor(geom, batch_size)
         key = tensor_to_array(mask).astype(np.bool_).tobytes()
         if key not in groups:
             groups[key] = (mask, [])
-        groups[key][1].append(chunk)
+        groups[key][1].append(geom_mesh)
     return list(groups.values())
 
 
@@ -213,25 +197,25 @@ def _sample_track_links_point_cloud_tensors(
         n_pts = n_per_link[i_l]
         link_idx = int(track_link_idx[i_l])
         link = solver.links[link_idx]
-        geom_chunks = get_mesh_geom_chunks(link, prefer_visual)
-        if not geom_chunks:
+        geoms_mesh = get_geoms_mesh(link, prefer_visual)
+        if not geoms_mesh:
             gs.raise_exception(f"No mesh geometry on tracked link index {link_idx}.")
-        for variant_mask, variant_chunks in _group_geoms_by_variant(geom_chunks, solver._B):
-            for n_geom_pts, (geom, verts, faces) in zip(_split_count_by_area(n_pts, variant_chunks), variant_chunks):
+        for variant_mask, variant_geoms_mesh in _group_geoms_by_variant(geoms_mesh, solver.n_envs_):
+            for n_geom_pts, (geom, verts, faces) in zip(
+                _split_count_by_area(n_pts, variant_geoms_mesh), variant_geoms_mesh
+            ):
                 if n_geom_pts <= 0:
                     continue
                 # Fixed seed: the cache key already discriminates between meshes (vertices+faces hashed), so the same
                 # mesh always resolves to the same sample, which keeps tactile readings reproducible across
                 # build/reset cycles.
-                pts_np, nrm_np = sample_mesh_point_cloud(
-                    verts, faces, n_geom_pts, seed=0, use_cache=True, return_normals=True
-                )
+                pts_np, nrm_np = sample_mesh_point_cloud(verts, faces, n_geom_pts, seed=0, return_normals=True)
 
                 li = torch.full((pts_np.shape[0],), link_idx, dtype=gs.tc_int, device=gs.device)
                 link_idx_chunks.append(li)
                 pos_chunks.append(torch.tensor(pts_np, dtype=gs.tc_float, device=gs.device))
                 nrm_chunks.append(torch.tensor(nrm_np, dtype=gs.tc_float, device=gs.device))
-                active_chunks.append(variant_mask.expand(pts_np.shape[0], solver._B))
+                active_chunks.append(variant_mask.expand(pts_np.shape[0], solver.n_envs_))
 
     if not pos_chunks:
         gs.raise_exception("PointCloudTactile sensor produced an empty object point cloud.")
@@ -252,117 +236,157 @@ class PointCloudBVH(BVHMetadata):
     """
     BVH over the tracked point clouds of one sensor class.
 
-    ``leaf_elem_idx`` entries are absolute rows into ``pc_pos_link`` / ``pc_active_envs_mask`` / ``pc_normal_link``
-    so a leaf hit resolves to per-point data with one indirection. See ``BVHMetadata`` for the shared scaffolding
-    semantics.
+    A tree spans a run of the points of one tracked link, so that leaf i_leaf holds the row i_leaf of the points (see
+    PointCloudPoints). See ``BVHMetadata`` for the shared scaffolding semantics.
     """
 
-    # Inverse of sensor_chunk_start/count: chunk_sensor_idx[i_c] is the owning sensor's index. Enables
-    # (env, chunk)-parallel kernels (e.g. ElastomerTaxel surface state) without rescanning sensor_chunk_start
+    # Inverse of sensors_tree_start/n_trees: trees_sensor_idx[i_tree] is the owning sensor's index. Enables
+    # (env, tree)-parallel kernels (e.g. ElastomerTaxel surface state) without rescanning sensors_tree_start
     # in every thread; ProximityTaxel parallelizes per-probe and does not consume this field.
-    chunk_sensor_idx: torch.Tensor = make_tensor_field((0,), dtype_factory=lambda: gs.tc_int)
+    trees_sensor_idx: torch.Tensor = make_tensor_field((0,), dtype_factory=lambda: gs.tc_int)
 
-    def append_sensor(self, *, pc_start_row: int, idx_cat: torch.Tensor, pos_cat: torch.Tensor) -> None:
+    def append_sensor(self, idx_cat: torch.Tensor, pos_cat: torch.Tensor) -> None:
         """
-        Build per-tracked-link chunks for one sensor and append into the flat tensors.
+        Append the trees of one sensor, one per tracked link, over its points in the frame of that link.
 
-        Must be called immediately after extending ``pc_pos_link`` by ``pos_cat`` so each leaf's element index
-        (``pc_start_row + local_row``) addresses the freshly-grown rows.
+        Must be called immediately after extending ``pc_pos_link`` by ``pos_cat``.
         """
-        n_local = int(pos_cat.shape[0])
-        if n_local == 0:
+        if pos_cat.shape[0] == 0:
             gs.raise_exception("PointCloudBVH.append_sensor called with empty point cloud.")
-
-        idx_np = tensor_to_array(idx_cat).astype(gs.np_int)
-        pos_np = tensor_to_array(pos_cat).astype(gs.np_float, copy=False)
-        unique_links = np.unique(idx_np)
-
-        chunk_start_for_sensor = int(self.chunk_link_idx.shape[0])
-        node_offset = int(self.node_min.shape[0])
-        point_offset = int(self.leaf_elem_idx.shape[0])
-
-        new_chunk_link_idx: list[int] = []
-        new_chunk_node_start: list[int] = []
-        new_chunk_node_count: list[int] = []
-        all_node_min: list[np.ndarray] = []
-        all_node_max: list[np.ndarray] = []
-        all_node_left: list[np.ndarray] = []
-        all_node_right: list[np.ndarray] = []
-        all_node_leaf_start: list[np.ndarray] = []
-        all_node_leaf_count: list[np.ndarray] = []
-        all_leaf_elem_idx: list[np.ndarray] = []
-
-        for link_idx in unique_links:
-            local_rows = np.nonzero(idx_np == int(link_idx))[0].astype(gs.np_int)
-            global_rows = (int(pc_start_row) + local_rows).astype(gs.np_int)
-            pts_link = pos_np[local_rows]
-
-            # Point cloud: AABB per element is degenerate (the point itself), so pass the points as both
-            # centroids and the per-element min/max bounds.
-            nmin, nmax, nleft, nright, npstart, npn, pidx = build_static_chunk_bvh(
-                pts_link, pts_link, pts_link, global_rows, BVH_LEAF_SIZE
-            )
-
-            new_chunk_link_idx.append(int(link_idx))
-            new_chunk_node_start.append(node_offset)
-            new_chunk_node_count.append(int(nmin.shape[0]))
-
-            all_node_min.append(nmin)
-            all_node_max.append(nmax)
-            # Rebase intra-chunk child / leaf-start indices into the flat tensors' absolute space.
-            all_node_left.append(np.where(nleft >= 0, nleft + node_offset, nleft).astype(gs.np_int))
-            all_node_right.append(np.where(nright >= 0, nright + node_offset, nright).astype(gs.np_int))
-            all_node_leaf_start.append(np.where(npn > 0, npstart + point_offset, npstart).astype(gs.np_int))
-            all_node_leaf_count.append(npn)
-            all_leaf_elem_idx.append(pidx)
-
-            node_offset += int(nmin.shape[0])
-            point_offset += int(pidx.shape[0])
-
-        nm = torch.tensor(np.concatenate(all_node_min, axis=0), dtype=gs.tc_float, device=gs.device)
-        nx = torch.tensor(np.concatenate(all_node_max, axis=0), dtype=gs.tc_float, device=gs.device)
-        nl = torch.tensor(np.concatenate(all_node_left, axis=0), dtype=gs.tc_int, device=gs.device)
-        nr = torch.tensor(np.concatenate(all_node_right, axis=0), dtype=gs.tc_int, device=gs.device)
-        nps = torch.tensor(np.concatenate(all_node_leaf_start, axis=0), dtype=gs.tc_int, device=gs.device)
-        npn_t = torch.tensor(np.concatenate(all_node_leaf_count, axis=0), dtype=gs.tc_int, device=gs.device)
-        pidx_t = torch.tensor(np.concatenate(all_leaf_elem_idx, axis=0), dtype=gs.tc_int, device=gs.device)
-        cli = torch.tensor(new_chunk_link_idx, dtype=gs.tc_int, device=gs.device)
-        cns = torch.tensor(new_chunk_node_start, dtype=gs.tc_int, device=gs.device)
-        cnn = torch.tensor(new_chunk_node_count, dtype=gs.tc_int, device=gs.device)
-        # Sensor index for this batch of chunks = current sensor count (the entry we're about to add).
-        sensor_idx_for_chunks = int(self.sensor_chunk_start.shape[0])
-        csi = torch.full((len(unique_links),), sensor_idx_for_chunks, dtype=gs.tc_int, device=gs.device)
-
-        self.node_min = concat_with_tensor(self.node_min, nm, expand=(nm.shape[0], 3))
-        self.node_max = concat_with_tensor(self.node_max, nx, expand=(nx.shape[0], 3))
-        self.node_left = concat_with_tensor(self.node_left, nl, expand=(nl.shape[0],))
-        self.node_right = concat_with_tensor(self.node_right, nr, expand=(nr.shape[0],))
-        self.node_leaf_start = concat_with_tensor(self.node_leaf_start, nps, expand=(nps.shape[0],))
-        self.node_leaf_count = concat_with_tensor(self.node_leaf_count, npn_t, expand=(npn_t.shape[0],))
-        self.leaf_elem_idx = concat_with_tensor(self.leaf_elem_idx, pidx_t, expand=(pidx_t.shape[0],))
-        self.chunk_link_idx = concat_with_tensor(self.chunk_link_idx, cli, expand=(cli.shape[0],))
-        self.chunk_sensor_idx = concat_with_tensor(self.chunk_sensor_idx, csi, expand=(csi.shape[0],))
-        self.chunk_node_start = concat_with_tensor(self.chunk_node_start, cns, expand=(cns.shape[0],))
-        self.chunk_node_count = concat_with_tensor(self.chunk_node_count, cnn, expand=(cnn.shape[0],))
-        self.sensor_chunk_start = concat_with_tensor(self.sensor_chunk_start, chunk_start_for_sensor, expand=(1,))
-        self.sensor_chunk_count = concat_with_tensor(self.sensor_chunk_count, len(unique_links), expand=(1,))
+        idx_np = tensor_to_array(idx_cat)
+        pos_np = tensor_to_array(pos_cat)
+        # The sampler emits the points of each tracked link as one run, a tree per run keeping the rows in order. A
+        # point is its own box.
+        runs_start = np.flatnonzero(np.diff(idx_np, prepend=-1))
+        runs_end = np.append(runs_start[1:], len(idx_np))
+        links_idx = idx_np[runs_start].tolist()
+        trees_pos = [pos_np[i_start:i_end] for i_start, i_end in zip(runs_start, runs_end)]
+        sensor_idx = torch.full((len(links_idx),), self.sensors_tree_start.shape[0], dtype=gs.tc_int, device=gs.device)
+        self.trees_sensor_idx = concat_with_tensor(self.trees_sensor_idx, sensor_idx, expand=(len(links_idx),))
+        self.append_trees(links_idx, trees_pos, trees_pos)
 
 
+# The tracked points of a point-cloud tactile sensor class
+PC_POINTS = Size("pc_points")
+
+
+class PointCloudPoints(Data, kind=DataKind.CONSTANT, shape=(PC_POINTS,)):
+    """The tracked points of a sensor class in the frame of their tracked link, and whether each environment carries
+    each."""
+
+    pos_link: qd.Tensor = field((float, 3))
+    is_active: qd.Tensor = field(bool, shape=(PC_POINTS, ENVS))
+
+
+# Elastomer geoms of an elastomer taxel class, and its sensors
+ELASTOMER_GEOMS = Size("elastomer_geoms")
+ELASTOMER_SENSORS = Size("elastomer_sensors")
+
+
+class ElastomerGeoms(Data, kind=DataKind.CONSTANT):
+    """The elastomer geoms of each sensor of a class, and the signed distances anchoring and releasing its shear."""
+
+    sensors_geom_start: qd.Tensor = field(int, shape=(ELASTOMER_SENSORS,))
+    sensors_n_geoms: qd.Tensor = field(int, shape=(ELASTOMER_SENSORS,))
+    # A surface point anchors below -sd_enter and releases above sd_exit
+    sensors_sd_enter: qd.Tensor = field(float, shape=(ELASTOMER_SENSORS,))
+    sensors_sd_exit: qd.Tensor = field(float, shape=(ELASTOMER_SENSORS,))
+    geoms_idx: qd.Tensor = field(int, shape=(ELASTOMER_GEOMS,))
+    geoms_is_active: qd.Tensor = field(bool, shape=(ELASTOMER_GEOMS, ENVS))
+
+
+class SurfaceState(Data, kind=DataKind.STATE, shape=(PC_POINTS, ENVS)):
+    """The state of each tracked point at the surface of the elastomer of its sensor in each environment."""
+
+    # Position in the frame of the link of the sensor
+    pos_sensor: qd.Tensor = field((float, 3))
+    # Position where the point anchored, zero while released
+    anchor_pos_sensor: qd.Tensor = field((float, 3))
+    depth: qd.Tensor = field(float)
+    is_anchored: qd.Tensor = field(bool)
+    # Whether the point lies near the elastomer of its sensor, cleared every step
+    is_candidate: qd.Tensor = field(bool)
+
+
+# The taxels of a proximity taxel class
+TAXELS = Size("taxels")
+
+
+class ProximitySums(Data, kind=DataKind.SCRATCH, shape=(TAXELS, ENVS)):
+    """The pressure of the points of a tree within the radius of each taxel, and its first moment about the taxel in
+    the frame of the tree, for the ground-truth radius then the measured one."""
+
+    pressure: qd.Tensor = field((float, 2))
+    moment: qd.Tensor = field((float, (2, 3)))
+
+
+@qd.data_oriented
+class ProximityPoints:
+    """The visitor of the points of a tree within the radius of a taxel, accumulating its pressure per radius.
+
+    The query is the taxel in the frame of the tree and its radii (see Query), the query index being the taxel. It
+    reads the tracked points (see PointCloudPoints), and accumulates the pressure of each taxel in each environment and
+    its moment, from which the velocity terms, linear in the offsets of the points, follow per tree (see
+    ProximitySums).
+    """
+
+    is_instance_level = False
+
+    def __init__(self, points: PointCloudPoints, sums: ProximitySums, EPS: qd.Tensor) -> None:
+        self.points = points
+        self.sums = sums
+        self.EPS = EPS
+        # The taxel in the frame of the tree, then its ground-truth and measured radii
+        self.Query = qd.types.struct(probe=qd.types.vector(3, gs.qd_float), radii=qd.types.vector(2, gs.qd_float))
+
+    @qd.func
+    def func_is_node_hit(
+        self,
+        i_b: int,
+        i_query: int,
+        i_node: int,
+        node_min: qd.types.vector(3),
+        node_max: qd.types.vector(3),
+        query,
+        bound: float,
+    ) -> bool:
+        return func_sphere_intersects_aabb(query.probe, bound, node_min, node_max)
+
+    @qd.func
+    def func_visit_leaf(self, i_b: int, i_query: int, i_inst: int, i_elem: int, query, bound: float) -> float:
+        if self.points.is_active[i_elem, i_b]:
+            radii = query.radii
+            offset_link = self.points.pos_link[i_elem] - query.probe
+            dist = offset_link.norm()
+            if dist < qd.max(radii[0], radii[1]) and dist > self.EPS[None]:
+                pressure = self.sums.pressure[i_query, i_b]
+                moment = self.sums.moment[i_query, i_b]
+                for i_r in qd.static(range(2)):
+                    point_pressure = radii[i_r] - dist
+                    if point_pressure > 0.0:
+                        pressure[i_r] = pressure[i_r] + point_pressure
+                        for i in qd.static(range(3)):
+                            moment[i_r, i] = moment[i_r, i] + point_pressure * offset_link[i]
+                self.sums.pressure[i_query, i_b] = pressure
+                self.sums.moment[i_query, i_b] = moment
+        return bound
+
+
+# Fastcache stays off for a kernel taking a visitor or a target (see RaycastTarget)
 @qd.kernel
 def _kernel_point_cloud_proximity_taxel_bvh(
-    probe_sensor_idx: qd.types.ndarray(),
-    links_idx: qd.types.ndarray(),
-    sensor_cache_start: qd.types.ndarray(),
-    sensor_probe_start: qd.types.ndarray(),
-    probe_positions_local: qd.types.ndarray(),
-    probe_local_normal: qd.types.ndarray(),
-    n_probes_per_sensor: qd.types.ndarray(),
-    bvh: ChunkedBVHData,
-    pc_pos_link: qd.types.ndarray(),
-    pc_active_envs_mask: qd.types.ndarray(),
-    probe_radii: qd.types.ndarray(),
-    probe_radii_noise: qd.types.ndarray(),
-    probe_gains: qd.types.ndarray(),
+    probes_sensor_idx: qd.types.ndarray(),
+    sensors_link_idx: qd.types.ndarray(),
+    sensors_cache_start: qd.types.ndarray(),
+    sensors_probe_start: qd.types.ndarray(),
+    probes_pos_local: qd.types.ndarray(),
+    probes_normal_local: qd.types.ndarray(),
+    sensors_n_probes: qd.types.ndarray(),
+    bvh: SensorTrees,
+    proximity_query: qd.template(),
+    probes_radius: qd.types.ndarray(),
+    probes_radius_noise: qd.types.ndarray(),
+    probes_gain: qd.types.ndarray(),
     stiffness: qd.types.ndarray(),
     shear_coupling: qd.types.ndarray(),
     twist_scalar: qd.types.ndarray(),
@@ -370,201 +394,155 @@ def _kernel_point_cloud_proximity_taxel_bvh(
     output_gt: qd.types.ndarray(),
     output_measured: qd.types.ndarray(),
     taxel_signal_buf: qd.types.ndarray(),
-    dyn_state: array_class.DynState,
+    dyn_state: DynState,
     eps: float,
 ):
-    total_n_probes = probe_positions_local.shape[0]
-    n_batches = output_gt.shape[-1]
+    total_n_probes = probes_pos_local.shape[0]
+    B = output_gt.shape[-1]
 
-    for i_p, i_b in qd.ndrange(total_n_probes, n_batches):
-        i_s = probe_sensor_idx[i_p]
-        sensor_link_idx = links_idx[i_s]
-        s_pos = dyn_state.links.pos[sensor_link_idx, i_b]
-        s_quat = dyn_state.links.quat[sensor_link_idx, i_b]
+    for i_p, i_b in qd.ndrange(total_n_probes, B):
+        i_s = probes_sensor_idx[i_p]
+        i_l_sensor = sensors_link_idx[i_s]
+        sensor_pos, sensor_quat = func_sensor_link_pose(i_l_sensor, i_b, dyn_state.links)
 
-        k_stiff = stiffness[i_s]
-        k_shear = shear_coupling[i_s]
-        k_twist = twist_scalar[i_s]
+        stiffness_i = stiffness[i_s]
+        shear_coupling_i = shear_coupling[i_s]
+        twist_scalar_i = twist_scalar[i_s]
         dens = proximity_density_scale[i_s, i_b]
-        n_probes = n_probes_per_sensor[i_s]
-        cache_start = sensor_cache_start[i_s]
-        _i_p = i_p - sensor_probe_start[i_s]
+        n_probes = sensors_n_probes[i_s]
+        i_cache_start = sensors_cache_start[i_s]
+        i_p_ = i_p - sensors_probe_start[i_s]
 
-        s_vel = dyn_state.links.cd_vel[sensor_link_idx, i_b]
-        s_ang = dyn_state.links.cd_ang[sensor_link_idx, i_b]
-        s_com = dyn_state.links.root_COM[sensor_link_idx, i_b]
+        sensor_vel, sensor_ang, _, _, sensor_com = func_sensor_link_motion(i_l_sensor, i_b, dyn_state.links)
 
-        probe_local = func_vec3_at(i_p, probe_positions_local)
-        probe_world = s_pos + gu.qd_transform_by_quat(probe_local, s_quat)
+        probe_pos_local = func_vec3_at(i_p, probes_pos_local)
+        probe_pos = sensor_pos + gu.qd_transform_by_quat(probe_pos_local, sensor_quat)
 
-        a_loc = func_vec3_at(i_p, probe_local_normal)
-        a_w = gu.qd_transform_by_quat(a_loc, s_quat)
-        a_norm = qd.sqrt(a_w.dot(a_w)) + eps
-        for j in qd.static(range(3)):
-            a_w[j] = a_w[j] / a_norm
+        normal_local = func_vec3_at(i_p, probes_normal_local)
+        normal_world = gu.qd_transform_by_quat(normal_local, sensor_quat)
+        normal_norm = qd.sqrt(normal_world.dot(normal_world)) + eps
+        normal = normal_world / normal_norm
 
-        R_gt = probe_radii[i_p]
-        R_gt_sq = R_gt * R_gt
-        probe_radius_noise = probe_radii_noise[i_p]
-        use_noised_radius = probe_radius_noise > eps
-        R_m = R_gt
-        if use_noised_radius:
-            R_m = func_noised_probe_radius(R_gt, probe_radius_noise)
-        R_m_sq = R_m * R_m
-        # Conservative traversal radius covers both branches; exact tests run per leaf candidate.
-        R_query = qd.max(R_gt, R_m)
-        R_query_sq = R_query * R_query
+        radius_gt = probes_radius[i_p]
+        probe_radius_noise = probes_radius_noise[i_p]
+        has_noised_radius = probe_radius_noise > eps
+        radius_m = radius_gt
+        if has_noised_radius:
+            radius_m = func_noised_probe_radius(radius_gt, probe_radius_noise, eps)
 
-        v_tax = s_vel + s_ang.cross(probe_world - s_com)
-
-        sum_p_gt = gs.qd_float(0.0)
-        fv_gt = qd.Vector.zero(gs.qd_float, 3)
-        omega_w_gt = gs.qd_float(0.0)
-        sum_p_m = gs.qd_float(0.0)
-        fv_m = qd.Vector.zero(gs.qd_float, 3)
-        omega_w_m = gs.qd_float(0.0)
-
-        chunk_start = bvh.sensor_chunk_start[i_s]
-        n_chunks = bvh.sensor_chunk_count[i_s]
-        for c_off in range(n_chunks):
-            i_c = chunk_start + c_off
-            track_link_idx = bvh.chunk_link_idx[i_c]
-            track_pos = dyn_state.links.pos[track_link_idx, i_b]
-            track_quat = dyn_state.links.quat[track_link_idx, i_b]
-            rcom_o = dyn_state.links.root_COM[track_link_idx, i_b]
-            cdv_o = dyn_state.links.cd_vel[track_link_idx, i_b]
-            cda_o = dyn_state.links.cd_ang[track_link_idx, i_b]
-            omega_c = (cda_o - s_ang).dot(a_w)  # Relative spin rate of the tracked link about the normal
-            # BVH nodes live in tracked-link local frame: bring the probe sphere center over.
-            probe_link = gu.qd_inv_transform_by_trans_quat(probe_world, track_pos, track_quat)
-
-            stack = qd.Vector.zero(gs.qd_int, qd.static(BVH_STACK_SIZE))
-            stack[0] = bvh.chunk_node_start[i_c]
-            stack_idx = 1
-
-            while stack_idx > 0:
-                stack_idx -= 1
-                n = stack[stack_idx]
-                bmin = func_vec3_at(n, bvh.node_min)
-                bmax = func_vec3_at(n, bvh.node_max)
-                if not func_sphere_intersects_aabb(probe_link, R_query_sq, bmin, bmax):
-                    continue
-                left = bvh.node_left[n]
-                if left == -1:
-                    pstart = bvh.node_leaf_start[n]
-                    pn = bvh.node_leaf_count[n]
-                    for j in range(pn):
-                        i_o = bvh.leaf_elem_idx[pstart + j]
-                        if not pc_active_envs_mask[i_o, i_b]:
-                            continue
-                        pos_l = func_vec3_at(i_o, pc_pos_link)
-                        d_link = pos_l - probe_link
-                        dsq = d_link.dot(d_link)
-                        dist = qd.sqrt(dsq)
-
-                        hit_gt = dsq <= R_gt_sq and dist > eps
-                        hit_m = use_noised_radius and dsq <= R_m_sq and dist > eps
-                        if hit_gt or hit_m:
-                            # d_link is the probe->point offset in the tracked-link frame; rotating it to world
-                            # and adding to probe_world yields the point's world position without a second transform.
-                            d_world = gu.qd_transform_by_quat(d_link, track_quat)
-                            pw = probe_world + d_world
-                            v_pc = cdv_o + cda_o.cross(pw - rcom_o)
-                            v_rel = v_pc - v_tax
-                            vdota = v_rel.dot(a_w)
-                            v_t = qd.Vector.zero(gs.qd_float, 3)
-                            for k2 in qd.static(range(3)):
-                                v_t[k2] = v_rel[k2] - a_w[k2] * vdota
-
-                            if hit_gt:
-                                P_i_gt = R_gt - dist
-                                if P_i_gt > 0.0:
-                                    sum_p_gt = sum_p_gt + P_i_gt
-                                    omega_w_gt = omega_w_gt + P_i_gt * omega_c
-                                    for k2 in qd.static(range(3)):
-                                        fv_gt[k2] = fv_gt[k2] + P_i_gt * v_t[k2]
-                            if hit_m:
-                                P_i_m = R_m - dist
-                                if P_i_m > 0.0:
-                                    sum_p_m = sum_p_m + P_i_m
-                                    omega_w_m = omega_w_m + P_i_m * omega_c
-                                    for k2 in qd.static(range(3)):
-                                        fv_m[k2] = fv_m[k2] + P_i_m * v_t[k2]
-                else:
-                    right = bvh.node_right[n]
-                    # Median split bounds depth at log2(N / leaf_size) << BVH_STACK_SIZE; the guard mirrors the
-                    # global rigid-BVH kernel so a future build strategy can't silently overflow the stack.
-                    if stack_idx < qd.static(BVH_STACK_SIZE - 2):
-                        stack[stack_idx] = left
-                        stack[stack_idx + 1] = right
-                        stack_idx += 2
-
-        if not use_noised_radius:
-            sum_p_m = sum_p_gt
-            omega_w_m = omega_w_gt
-            for j in qd.static(range(3)):
-                fv_m[j] = fv_gt[j]
+        pressure_sum = qd.Vector.zero(gs.qd_float, 2)
+        omega_w = qd.Vector.zero(gs.qd_float, 2)
+        pressure_vel_sum = qd.Matrix.zero(gs.qd_float, 2, 3)
+        v_tax = sensor_vel + sensor_ang.cross(probe_pos - sensor_com)
+        for i_tree in range(bvh.sensors_tree_start[i_s], bvh.sensors_tree_start[i_s] + bvh.sensors_n_trees[i_s]):
+            i_l_track = bvh.trees_link_idx[i_tree]
+            track_pos = dyn_state.links.pos[i_l_track, i_b]
+            track_quat = dyn_state.links.quat[i_l_track, i_b]
+            track_ang = dyn_state.links.cd_ang[i_l_track, i_b]
+            # The tree lives in the frame of its tracked link
+            probe_pos_track = gu.qd_inv_transform_by_trans_quat(probe_pos, track_pos, track_quat)
+            proximity_query.sums.pressure[i_p, i_b] = qd.Vector.zero(gs.qd_float, 2)
+            proximity_query.sums.moment[i_p, i_b] = qd.Matrix.zero(gs.qd_float, 2, 3)
+            i_node_root = bvh.trees.trees_root_idx[i_tree]
+            leaf_offset = bvh.trees.trees_leaf_offset[i_tree]
+            func_bvh_traverse(
+                i_b,
+                i_p,
+                i_node_root,
+                leaf_offset,
+                leaf_base=0,
+                query=proximity_query.Query(probe=probe_pos_track, radii=qd.Vector([radius_gt, radius_m])),
+                bound=qd.max(radius_gt, radius_m) ** 2,
+                tree=bvh.trees.tree,
+                visitor=proximity_query,
+            )
+            # The relative velocity of a point is affine in its offset d from the taxel in the frame of the tree,
+            # v_rel = v_rel0 + track_ang x (R d), so the sums of the pressure P and of P d give the sum of P v_rel. The
+            # spin rate of the tracked link about the normal is common to the points of the tree.
+            v_rel0 = (
+                dyn_state.links.cd_vel[i_l_track, i_b]
+                + track_ang.cross(probe_pos - dyn_state.links.root_COM[i_l_track, i_b])
+                - v_tax
+            )
+            omega_c = (track_ang - sensor_ang).dot(normal)
+            pressure = proximity_query.sums.pressure[i_p, i_b]
+            moment = proximity_query.sums.moment[i_p, i_b]
+            for i_r in qd.static(range(2)):
+                moment_world = gu.qd_transform_by_quat(
+                    qd.Vector([moment[i_r, 0], moment[i_r, 1], moment[i_r, 2]]), track_quat
+                )
+                pressure_vel_rel = pressure[i_r] * v_rel0 + track_ang.cross(moment_world)
+                pressure_vel_t = pressure_vel_rel - normal * pressure_vel_rel.dot(normal)
+                pressure_sum[i_r] = pressure_sum[i_r] + pressure[i_r]
+                omega_w[i_r] = omega_w[i_r] + pressure[i_r] * omega_c
+                for i in qd.static(range(3)):
+                    pressure_vel_sum[i_r, i] = pressure_vel_sum[i_r, i] + pressure_vel_t[i]
+        pressure_sum_gt, pressure_sum_m = pressure_sum[0], pressure_sum[1]
+        omega_w_gt, omega_w_m = omega_w[0], omega_w[1]
+        pressure_vel_sum_gt = qd.Vector([pressure_vel_sum[0, 0], pressure_vel_sum[0, 1], pressure_vel_sum[0, 2]])
+        pressure_vel_sum_m = qd.Vector([pressure_vel_sum[1, 0], pressure_vel_sum[1, 1], pressure_vel_sum[1, 2]])
 
         # Penetration-weighted average of the spin rate over contacts; the per-probe gain cancels in the ratio, so
         # this uses the pre-gain accumulators.
         omega_n_gt = gs.qd_float(0.0)
-        if sum_p_gt > eps:
-            omega_n_gt = omega_w_gt / sum_p_gt
+        if pressure_sum_gt > eps:
+            omega_n_gt = omega_w_gt / pressure_sum_gt
         omega_n_m = gs.qd_float(0.0)
-        if sum_p_m > eps:
-            omega_n_m = omega_w_m / sum_p_m
+        if pressure_sum_m > eps:
+            omega_n_m = omega_w_m / pressure_sum_m
 
         # Apply the per-(env, probe) gain to the measured accumulators; force is linear in them, so this scales it.
-        gain_m = probe_gains[i_b, i_p]
-        sum_p_m = sum_p_m * gain_m
-        for j in qd.static(range(3)):
-            fv_m[j] = fv_m[j] * gain_m
+        gain_m = probes_gain[i_b, i_p]
+        pressure_sum_m_gained = pressure_sum_m * gain_m
+        pressure_vel_sum_m_gained = pressure_vel_sum_m * gain_m
 
-        taxel_signal_buf[i_p, i_b] = sum_p_m
+        taxel_signal_buf[i_p, i_b] = pressure_sum_m_gained
 
         # Lever arm from the sensor link origin to the taxel, in world frame.
-        lever_world = probe_world - s_pos
+        lever_world = probe_pos - sensor_pos
 
         force_world_gt = qd.Vector.zero(gs.qd_float, 3)
-        for j in qd.static(range(3)):
-            force_world_gt[j] = k_stiff * dens * sum_p_gt * a_w[j]
-        if k_shear > eps:
-            for j in qd.static(range(3)):
-                force_world_gt[j] = force_world_gt[j] + k_shear * dens * fv_gt[j]
+        for i in qd.static(range(3)):
+            force_world_gt[i] = stiffness_i * dens * pressure_sum_gt * normal[i]
+        if shear_coupling_i > eps:
+            for i in qd.static(range(3)):
+                force_world_gt[i] = force_world_gt[i] + shear_coupling_i * dens * pressure_vel_sum_gt[i]
 
         # Torque is the moment of the full force about the sensor link origin, minus a spin term along the normal
         # driven by the relative twist rate.
         torque_world_gt = lever_world.cross(force_world_gt)
-        for j in qd.static(range(3)):
-            torque_world_gt[j] = torque_world_gt[j] - a_w[j] * (k_twist * omega_n_gt)
+        for i in qd.static(range(3)):
+            torque_world_gt[i] = torque_world_gt[i] - normal[i] * (twist_scalar_i * omega_n_gt)
 
-        force_link_gt = gu.qd_inv_transform_by_quat(force_world_gt, s_quat)
-        torque_link_gt = gu.qd_inv_transform_by_quat(torque_world_gt, s_quat)
+        force_link_gt = gu.qd_inv_transform_by_quat(force_world_gt, sensor_quat)
+        torque_link_gt = gu.qd_inv_transform_by_quat(torque_world_gt, sensor_quat)
 
         force_world_measured = qd.Vector.zero(gs.qd_float, 3)
-        for j in qd.static(range(3)):
-            force_world_measured[j] = k_stiff * dens * sum_p_m * a_w[j]
-        if k_shear > eps:
-            for j in qd.static(range(3)):
-                force_world_measured[j] = force_world_measured[j] + k_shear * dens * fv_m[j]
+        for i in qd.static(range(3)):
+            force_world_measured[i] = stiffness_i * dens * pressure_sum_m_gained * normal[i]
+        if shear_coupling_i > eps:
+            for i in qd.static(range(3)):
+                force_world_measured[i] = (
+                    force_world_measured[i] + shear_coupling_i * dens * pressure_vel_sum_m_gained[i]
+                )
 
         torque_world_measured = lever_world.cross(force_world_measured)
-        for j in qd.static(range(3)):
-            torque_world_measured[j] = torque_world_measured[j] - a_w[j] * (k_twist * omega_n_m)
+        for i in qd.static(range(3)):
+            torque_world_measured[i] = torque_world_measured[i] - normal[i] * (twist_scalar_i * omega_n_m)
 
-        force_link_measured = gu.qd_inv_transform_by_quat(force_world_measured, s_quat)
-        torque_link_measured = gu.qd_inv_transform_by_quat(torque_world_measured, s_quat)
+        force_link_measured = gu.qd_inv_transform_by_quat(force_world_measured, sensor_quat)
+        torque_link_measured = gu.qd_inv_transform_by_quat(torque_world_measured, sensor_quat)
 
-        force_start = cache_start + _i_p * 3
-        torque_start = cache_start + n_probes * 3 + _i_p * 3
-        for j in qd.static(range(3)):
-            output_gt[force_start + j, i_b] = force_link_gt[j]
-        for j in qd.static(range(3)):
-            output_gt[torque_start + j, i_b] = torque_link_gt[j]
-        for j in qd.static(range(3)):
-            output_measured[force_start + j, i_b] = force_link_measured[j]
-        for j in qd.static(range(3)):
-            output_measured[torque_start + j, i_b] = torque_link_measured[j]
+        i_cache_force_start = i_cache_start + i_p_ * 3
+        i_cache_torque_start = i_cache_start + n_probes * 3 + i_p_ * 3
+        for i in qd.static(range(3)):
+            output_gt[i_cache_force_start + i, i_b] = force_link_gt[i]
+        for i in qd.static(range(3)):
+            output_gt[i_cache_torque_start + i, i_b] = torque_link_gt[i]
+        for i in qd.static(range(3)):
+            output_measured[i_cache_force_start + i, i_b] = force_link_measured[i]
+        for i in qd.static(range(3)):
+            output_measured[i_cache_torque_start + i, i_b] = torque_link_measured[i]
 
 
 @dataclass
@@ -577,39 +555,38 @@ class PointCloudTactileSharedMetadata(ProbeSensorMetadataMixin, RigidSensorMetad
     pc_active_envs_mask: torch.Tensor = make_tensor_field((0, 0), dtype_factory=lambda: gs.tc_bool)
     sensor_pc_start: torch.Tensor = make_tensor_field((0,), dtype_factory=lambda: gs.tc_int)
     sensor_pc_n: torch.Tensor = make_tensor_field((0,), dtype_factory=lambda: gs.tc_int)
-    pc_bvh: PointCloudBVH = field(default_factory=PointCloudBVH)
+    pc_bvh: PointCloudBVH = dataclasses.field(default_factory=PointCloudBVH)
+    # The tracked points of every sensor, built with the trees once the last sensor of the class is built
+    points: PointCloudPoints | None = None
 
 
-PointCloudTactileSensorMetadataMixinT = TypeVar(
-    "PointCloudTactileSensorMetadataMixinT", bound=PointCloudTactileSharedMetadata
-)
+class PointCloudTactileSensorMixin[PointCloudTactileSensorMetadataMixinT: PointCloudTactileSharedMetadata](
+    ProbeSensorMixin[PointCloudTactileSensorMetadataMixinT]
+):
+    def __init__(self, options: "SensorOptions"):
+        super().__init__(options)
+        # The tracked links the points of the sensor are on, the rank of the link of each point among them, the points
+        # in the frame of their link, and whether each environment holds each point.
+        self._debug_pc_links_idx: torch.Tensor | None = None
+        self._debug_pc_links_rank: torch.Tensor | None = None
+        self._debug_pc_pos_local: torch.Tensor | None = None
+        self._debug_pc_is_active: torch.Tensor | None = None
 
-
-class PointCloudTactileSensorMixin(ProbeSensorMixin[PointCloudTactileSensorMetadataMixinT]):
-    def __init__(self, options: "SensorOptions", idx: int, shared_context, shared_metadata, manager: "SensorManager"):
-        super().__init__(options, idx, shared_context, shared_metadata, manager)
-        self._probe_start_idx = -1
-        self._debug_pc_chunks: list[tuple[int, torch.Tensor, torch.Tensor]] | None = None
-
+    @gs.assert_unbuilt
     def build(self):
         super().build()
-        self._probe_start_idx = int(self._shared_metadata.sensor_probe_start[self._idx].item())
 
         pc_start_row = self._shared_metadata.pc_pos_link.shape[0]
+        with gs.indices.scope(self._shared_metadata.solver), gs.indices.scope(self.entity):
+            tracked_links_idx = tuple(
+                dict.fromkeys(link.idx for selector in self._options.track_link_idx for link in selector.resolve())
+            )
         idx_cat, pos_cat, nrm_cat, active_cat = _sample_track_links_point_cloud_tensors(
             self._shared_metadata.solver,
-            np.asarray(self._options.track_link_idx, dtype=gs.np_int),
+            np.asarray(tracked_links_idx, dtype=gs.np_int),
             self._options.n_sample_points,
             self._options.use_visual_mesh,
         )
-        if self._options.draw_debug:
-            self._debug_pc_chunks = []
-            for lid in torch.unique(idx_cat):
-                mask = idx_cat == lid
-                self._debug_pc_chunks.append((int(lid.item()), pos_cat[mask].clone(), active_cat[mask].clone()))
-        else:
-            self._debug_pc_chunks = None
-
         self._shared_metadata.pc_link_idx = concat_with_tensor(
             self._shared_metadata.pc_link_idx, idx_cat, expand=(idx_cat.shape[0],)
         )
@@ -629,52 +606,52 @@ class PointCloudTactileSensorMixin(ProbeSensorMixin[PointCloudTactileSensorMetad
             self._shared_metadata.sensor_pc_n, self._shared_metadata.pc_pos_link.shape[0] - pc_start_row, expand=(1,)
         )
 
-        # BVH growth follows pc_pos_link growth in lockstep: each leaf's leaf_elem_idx is an absolute
-        # row into the just-grown pc_pos_link.
-        self._shared_metadata.pc_bvh.append_sensor(pc_start_row=pc_start_row, idx_cat=idx_cat, pos_cat=pos_cat)
+        # BVH growth follows pc_pos_link growth in lockstep: the leaves of the trees follow the rows of the points
+        self._shared_metadata.pc_bvh.append_sensor(idx_cat, pos_cat)
+        if self._idx == len(self._manager._sensors_by_type[type(self)]) - 1:
+            self._shared_metadata.pc_bvh.build()
+            n_points, B = self._shared_metadata.pc_active_envs_mask.shape
+            points = PointCloudPoints(sizes=dict(pc_points=n_points, envs=B))
+            points.pos_link.from_numpy(tensor_to_array(self._shared_metadata.pc_pos_link))
+            points.is_active.from_numpy(tensor_to_array(self._shared_metadata.pc_active_envs_mask))
+            self._shared_metadata.points = points
 
-    def _draw_debug_probes(
-        self, context: "RasterizerContext", color_groups_fn: Callable[[list[int] | None], list[tuple]] | None = None
-    ) -> tuple[list[int] | None, int, np.ndarray | None]:
-        envs_idx, n_debug_envs, env_offsets = super()._draw_debug_probes(context, color_groups_fn)
-
-        if self._debug_pc_chunks is None:
-            return envs_idx, n_debug_envs, env_offsets
-        world_chunks: list[np.ndarray] = []
-        for link_idx, pos_local, active_envs_mask in self._debug_pc_chunks:
-            track_link = self._shared_metadata.solver.links[link_idx]
-            if envs_idx is not None:
-                active_mask = tensor_to_array(active_envs_mask[:, envs_idx].T).astype(bool)
-                if not active_mask.any():
-                    continue
-                track_pos = track_link.get_pos(envs_idx, relative=False)[:, None, :]
-                track_quat = track_link.get_quat(envs_idx, relative=False)[:, None, :]
-                pc_world = gu.transform_by_trans_quat(pos_local[None, :, :], track_pos, track_quat)
-                pc_world = tensor_to_array(pc_world) + env_offsets[:, None, :]
-                world_chunks.append(pc_world[active_mask])
-            else:
-                active_mask = active_envs_mask[:, 0]
-                pos_active = pos_local[active_mask]
-                if pos_active.numel() == 0:
-                    continue
-                track_pos = track_link.get_pos(envs_idx, relative=False).reshape(3)
-                track_quat = track_link.get_quat(envs_idx, relative=False).reshape(4)
-                world_chunks.append(tensor_to_array(gu.transform_by_trans_quat(pos_active, track_pos, track_quat)))
-        if world_chunks:
-            self._debug_objects.append(
-                context.draw_debug_spheres(
-                    poss=np.concatenate(world_chunks, axis=0),
-                    radius=float(self._options.debug_point_cloud_radius),
-                    color=self._options.debug_point_cloud_color,
-                )
+    def _update_probes_markers(
+        self,
+        markers: tuple[Shape, ...],
+        envs_idx: torch.Tensor | None,
+        is_contact: torch.Tensor | None,
+        invalidated_by: dict[TrackableMixin, tuple[StateChange, ...]],
+    ) -> tuple[Points, ...]:
+        # The points of the point cloud of the tracked links follow the markers of the probes
+        if markers:
+            pc_marker = markers[-1]
+        else:
+            pc_start = int(self._shared_metadata.sensor_pc_start[self._idx])
+            pc_slice = slice(pc_start, pc_start + int(self._shared_metadata.sensor_pc_n[self._idx]))
+            self._debug_pc_links_idx, self._debug_pc_links_rank = torch.unique(
+                self._shared_metadata.pc_link_idx[pc_slice], return_inverse=True
             )
-        return envs_idx, n_debug_envs, env_offsets
-
-    def _debug_probe_buffer_magnitudes(self, buffer: torch.Tensor, envs_idx: list[int] | None) -> np.ndarray:
-        values = buffer[self._probe_start_idx : self._probe_start_idx + self._n_probes]
-        if envs_idx is None:
-            return tensor_to_array(values[:, 0])
-        return tensor_to_array(values[:, envs_idx].T)
+            self._debug_pc_pos_local = self._shared_metadata.pc_pos_link[pc_slice].clone()
+            self._debug_pc_is_active = self._shared_metadata.pc_active_envs_mask[pc_slice].T.clone()
+            pc_marker = Points(
+                torch.zeros((*self._debug_pc_is_active.shape, 3), dtype=gs.tc_float, device=gs.device),
+                self._options.debug_point_cloud_radius,
+                self._options.debug_point_cloud_color,
+                is_active=torch.zeros_like(self._debug_pc_is_active),
+                invalidated_by={self._shared_metadata.solver: (StateChange.GEOMETRY,), self: (StateChange.MODEL,)},
+            )
+        solver = self._shared_metadata.solver
+        links_pos = solver.get_links_pos(self._debug_pc_links_idx, envs_idx)
+        links_quat = solver.get_links_quat(self._debug_pc_links_idx, envs_idx)
+        pc_pos, pc_is_active = pc_marker.pos, pc_marker.is_active
+        pc_pos[envs_idx] = gu.transform_by_trans_quat(
+            self._debug_pc_pos_local,
+            links_pos[..., self._debug_pc_links_rank, :],
+            links_quat[..., self._debug_pc_links_rank, :],
+        )
+        pc_is_active[envs_idx] = self._debug_pc_is_active[envs_idx]
+        return (*super()._update_probes_markers(markers[:-1], envs_idx, is_contact, invalidated_by), pc_marker)
 
 
 class ProximityTaxelReturnType(NamedTuple):
@@ -696,6 +673,8 @@ class ProximityTaxelMetadata(
     twist_scalar: torch.Tensor = make_tensor_field((0,))
     proximity_density_scale: torch.Tensor = make_tensor_field((0, 0))
     taxel_signal_buf: torch.Tensor = make_tensor_field((0, 0))
+    # The query of the points within the radius of each taxel, built once the last sensor of the class is built
+    proximity_query: ProximityPoints | None = None
 
 
 class ProximityTaxelSensor(
@@ -711,13 +690,12 @@ class ProximityTaxelSensor(
     # Two channel groups: force xyz followed by torque xyz (probe-major within each group).
     _taxel_channel_groups: int = 2
 
-    def __init__(
-        self, options: ProximityTaxelOptions, idx: int, shared_context, shared_metadata, manager: "SensorManager"
-    ):
-        super().__init__(options, idx, shared_context, shared_metadata, manager)
+    def __init__(self, options: ProximityTaxelOptions):
+        super().__init__(options)
         # Resolve the grid frame for spatial crosstalk (flat pos/normals are already populated by the base mixins).
         self._setup_crosstalk_grid(options)
 
+    @gs.assert_unbuilt
     def build(self):
         super().build()
         if self._options.is_crosstalk_enabled and self._use_grid_crosstalk:
@@ -739,11 +717,16 @@ class ProximityTaxelSensor(
         self._shared_metadata.proximity_density_scale = concat_with_tensor(
             self._shared_metadata.proximity_density_scale,
             self._options.density_scalar / active_count,
-            expand=(1, self._manager._sim._B),
+            expand=(1, self._manager.n_envs_),
         )
         self._shared_metadata.taxel_signal_buf = torch.zeros(
-            (self._shared_metadata.total_n_probes, self._manager._sim._B), dtype=gs.tc_float, device=gs.device
+            (self._shared_metadata.total_n_probes, self._manager.n_envs_), dtype=gs.tc_float, device=gs.device
         )
+        if self._idx == len(self._manager._sensors_by_type[type(self)]) - 1:
+            sums = ProximitySums(sizes=dict(taxels=self._shared_metadata.total_n_probes, envs=self._manager.n_envs_))
+            self._shared_metadata.proximity_query = ProximityPoints(
+                self._shared_metadata.points, sums, self._shared_metadata.solver.rigid_info.EPS
+            )
 
     def _get_return_format(self) -> tuple[tuple[int, ...], ...]:
         shape = (*self._probe_layout_shape, 3)
@@ -780,9 +763,8 @@ class ProximityTaxelSensor(
             shared_metadata.probe_positions,
             shared_metadata.probe_local_normal,
             shared_metadata.n_probes_per_sensor,
-            bvh.kernel_bvh,
-            shared_metadata.pc_pos_link,
-            shared_metadata.pc_active_envs_mask,
+            bvh.sensor_trees,
+            shared_metadata.proximity_query,
             shared_metadata.probe_radii,
             shared_metadata.probe_radii_noise,
             shared_metadata.probe_gains,
@@ -800,38 +782,40 @@ class ProximityTaxelSensor(
             ground_truth_data_timeline.at(0, copy=False).copy_(current_ground_truth_data_T.T)
         measured.copy_(measured_cols_b.T)
 
-    def _draw_debug(self, context: "RasterizerContext"):
-        self._draw_debug_probes(
-            context,
-            self._tactile_color_groups_fn(
-                lambda envs_idx: (
-                    self._debug_probe_buffer_magnitudes(self._shared_metadata.taxel_signal_buf, envs_idx) >= gs.EPS
-                )
-            ),
+    def _update_markers(self, markers: tuple[Shape, ...], envs_idx: torch.Tensor | None) -> tuple[Shape, ...]:
+        probes_slice = slice(self._probe_start_idx, self._probe_start_idx + self._n_probes)
+        taxel_signal = self._shared_metadata.taxel_signal_buf[probes_slice, self._sanitize_envs_idx(envs_idx)]
+        # The forces follow the configuration and the relative velocities
+        invalidated_by = {
+            self._shared_metadata.solver: (StateChange.GEOMETRY, StateChange.DYNAMICS),
+            self: (StateChange.MODEL,),
+        }
+        return self._update_probes_markers(
+            markers, envs_idx, is_contact=taxel_signal.T >= gs.EPS, invalidated_by=invalidated_by
         )
 
 
 @qd.func
 def _func_elastomer_min_sdf_over_active_geoms(
     i_b: int,
-    geom_start: int,
-    geom_idx: qd.types.ndarray(),
+    i_g_start: int,
+    geoms_idx: qd.Tensor,
     point_world: qd.types.vector(3),
-    geom_n: int,
-    geom_active_envs_mask: qd.types.ndarray(),
-    dyn_state: array_class.DynState,
-    dyn_info: array_class.DynInfo,
-    collider_info: array_class.ColliderInfo,
+    n_geoms: int,
+    geoms_is_active: qd.Tensor,
+    dyn_state: DynState,
+    dyn_info: DynInfo,
+    sdf_info: SDFInfo,
 ) -> float:
-    min_sdf = float(1.0e6)
-    geom_end = geom_start + geom_n
-    for i_gm in range(geom_start, geom_end):
-        if not geom_active_envs_mask[i_gm, i_b]:
+    sd_min = float(1.0e6)
+    i_g_end = i_g_start + n_geoms
+    for i_g_ in range(i_g_start, i_g_end):
+        if not geoms_is_active[i_g_, i_b]:
             continue
-        i_g = geom_idx[i_gm]
+        i_g = geoms_idx[i_g_]
         # AABB pre-cull: the geom is fully contained in its world AABB, so a point strictly outside
         # the AABB has sdf > 0 and can't be the min when any other geom contains the point. If no
-        # geom contains the point, min_sdf stays at 1.0e6 -- callers map that to depth=0 and the
+        # geom contains the point, sd_min stays at 1.0e6 -- callers map that to depth=0 and the
         # surface-state "exit" branch (sdf > sdf_exit), both correct.
         amin = dyn_state.geoms.aabb_min[i_g, i_b]
         amax = dyn_state.geoms.aabb_max[i_g, i_b]
@@ -844,10 +828,10 @@ def _func_elastomer_min_sdf_over_active_geoms(
             or point_world[2] > amax[2]
         ):
             continue
-        sd = sdf.sdf_func_world(i_g, i_b, point_world, dyn_state.geoms, dyn_info.geoms, collider_info.sdf)
-        if sd < min_sdf:
-            min_sdf = sd
-    return min_sdf
+        sd = sdf.func_world(i_g, i_b, point_world, dyn_state.geoms, dyn_info.geoms, sdf_info)
+        if sd < sd_min:
+            sd_min = sd
+    return sd_min
 
 
 @qd.func
@@ -859,21 +843,18 @@ def _func_elastomer_tangent(vec: qd.types.vector(3), normal: qd.types.vector(3))
 def _func_elastomer_update_surface_anchor(
     i_b: int,
     i_o: int,
-    sdf_value: float,
+    sd: float,
     point_sensor: qd.types.vector(3),
-    sdf_enter: float,
-    sdf_exit: float,
-    surface_entry_pos_sensor_buf: qd.types.ndarray(),
-    surface_initialized_buf: qd.types.ndarray(),
+    sd_enter: float,
+    sd_exit: float,
+    surface: SurfaceState,
 ):
-    if sdf_value > sdf_exit:
-        surface_initialized_buf[i_b, i_o] = False
-        for k in qd.static(range(3)):
-            surface_entry_pos_sensor_buf[i_b, i_o, k] = 0.0
-    elif (not surface_initialized_buf[i_b, i_o]) and sdf_value < -sdf_enter:
-        surface_initialized_buf[i_b, i_o] = True
-        for k in qd.static(range(3)):
-            surface_entry_pos_sensor_buf[i_b, i_o, k] = point_sensor[k]
+    if sd > sd_exit:
+        surface.is_anchored[i_o, i_b] = False
+        surface.anchor_pos_sensor[i_o, i_b] = qd.Vector.zero(gs.qd_float, 3)
+    elif (not surface.is_anchored[i_o, i_b]) and sd < -sd_enter:
+        surface.is_anchored[i_o, i_b] = True
+        surface.anchor_pos_sensor[i_o, i_b] = point_sensor
 
 
 @qd.func
@@ -897,20 +878,22 @@ def _func_elastomer_direct_dilate_contribution(
     Gaussian first-moment, 0 = incompressible ``r_hat/r``, in-between = peak-normalized blend).
     """
     planar_diff = _func_elastomer_tangent(target_pos - source_pos, target_normal)
-    r2 = planar_diff.dot(planar_diff)
-    gaussian = qd.exp(-lam * r2)
+    r_sq = planar_diff.dot(planar_diff)
+    gaussian = qd.exp(-lam * r_sq)
     normal_bulge = target_normal * qd.pow(depth, normal_exponent) * gaussian
     w = depth * gaussian  # compressibility >= 1: pure local Gaussian
     if compressibility < 1.0:
-        inv = gs.qd_float(1.0) / (r2 + eps * eps)
+        r_sq_inv = gs.qd_float(1.0) / (r_sq + eps * eps)
         if compressibility <= 0.0:  # pure incompressible r_hat / r
-            w = depth * inv
+            w = depth * r_sq_inv
         else:  # blend, each kernel peak-normalized (see the FFT builder for the closed-form peaks)
             # math.exp(-0.5) == 1/sqrt(e) is the peak of r*exp(-lambda r^2); read it inline rather than from a
             # module constant so the fastcache purity check stays happy (the math module is an allowed capture).
-            norm_g = gs.qd_float(qd.static(math.exp(-0.5))) / qd.sqrt(gs.qd_float(2.0) * lam)
-            norm_i = gs.qd_float(1.0) / (gs.qd_float(2.0) * eps)
-            w = depth * (compressibility * gaussian / norm_g + (gs.qd_float(1.0) - compressibility) * inv / norm_i)
+            norm_gaussian = gs.qd_float(qd.static(math.exp(-0.5))) / qd.sqrt(gs.qd_float(2.0) * lam)
+            norm_inv = gs.qd_float(1.0) / (gs.qd_float(2.0) * eps)
+            w = depth * (
+                compressibility * gaussian / norm_gaussian + (gs.qd_float(1.0) - compressibility) * r_sq_inv / norm_inv
+            )
     return (planar_diff * w + normal_bulge) * scale
 
 
@@ -945,7 +928,7 @@ def _collect_collision_geom_idx(solver, track_link_idx: np.ndarray) -> tuple[tor
         link = solver.links[link_i]
         for geom in link.geoms:
             geom_idx.append(int(geom.idx))
-            active_masks.append(_active_envs_mask_tensor(geom, solver._B))
+            active_masks.append(_active_envs_mask_tensor(geom, solver.n_envs_))
     if not geom_idx:
         gs.raise_exception("ElastomerTaxel tracked links must have collision geometry for SDF queries.")
     return torch.tensor(geom_idx, dtype=gs.tc_int, device=gs.device), torch.stack(active_masks, dim=0)
@@ -956,7 +939,6 @@ _LAYER_Q_MIN: Final[float] = 1e-3
 _LAYER_Q_MAX: Final[float] = 30.0
 
 
-@torch.jit.script
 def _bonded_layer_transfer(q: torch.Tensor, q_min: float = _LAYER_Q_MIN, q_max: float = _LAYER_Q_MAX) -> torch.Tensor:
     """In-plane transfer ``S(q)`` of an incompressible elastic layer of thickness ``h`` bonded to a rigid base,
     with a shear-free top surface of prescribed normal displacement. For dimensionless wavenumber ``q = |k| * h``,
@@ -979,7 +961,6 @@ def _bonded_layer_transfer(q: torch.Tensor, q_min: float = _LAYER_Q_MIN, q_max: 
     return 2.0 * q * q / denom
 
 
-@torch.jit.script
 def _precompute_hydroshear_dilate_kernel_fft(
     lambda_d: float,
     grid_spacing: tuple[float, float],
@@ -1065,211 +1046,102 @@ def _dilate_kernel_builder(meta_entry: GridFFTMeta, fft_n: tuple[int, int]) -> t
     )
 
 
-@qd.func
-def _func_elastomer_min_signed_dist_bvh(
-    i_t: int,
-    i_b: int,
-    i_s: int,
-    probe_world: qd.types.vector(3),
-    bvh_nodes: qd.template(),
-    bvh_morton_codes: qd.template(),
-    track_geom_mask: qd.types.ndarray(),
-    dyn_state: array_class.DynState,
-    dyn_info: array_class.DynInfo,
-    max_query_dist: float,
-) -> float:
-    """
-    BVH-based signed distance from ``probe_world`` to the nearest triangle of any geom flagged for this sensor in
-    ``track_geom_mask`` (shape ``(B, n_sensors, n_geoms)``).
-
-    Sign is positive when the probe is outside the surface (closest-triangle face-normal points away from probe),
-    negative when inside. Mirrors the return contract of ``_func_elastomer_min_sdf_over_active_geoms`` so callers
-    consume ``max(0, -signed)`` identically.
-
-    Uses ``max_query_dist`` as the BVH cull radius: probes farther than that from every candidate triangle are
-    treated as fully outside (returns ``+max_query_dist``), which downstream maps to depth = 0.
-    """
-    # The tree's own leaf count: a compacted-subset tree (see RaycastContext.activate) has fewer leaves than faces.
-    n_triangles = bvh_morton_codes.shape[1]
-    best_dist = max_query_dist
-    best_dist_sq = best_dist * best_dist
-    best_signed = max_query_dist
-
-    node_stack = qd.Vector.zero(gs.qd_int, qd.static(_BVH_STACK_SIZE))
-    node_stack[0] = 0
-    stack_idx = 1
-
-    while stack_idx > 0:
-        stack_idx -= 1
-        node_idx = node_stack[stack_idx]
-        node = bvh_nodes[i_t, node_idx]
-
-        if not func_sphere_intersects_aabb(probe_world, best_dist_sq, node.bound.min, node.bound.max):
-            continue
-
-        if node.left == -1:
-            sorted_leaf_idx = node_idx - (n_triangles - 1)
-            i_f = qd.cast(bvh_morton_codes[i_t, sorted_leaf_idx][1], gs.qd_int)
-            i_g = dyn_info.faces.geom_idx[i_f]
-            if not track_geom_mask[i_b, i_s, i_g]:
-                continue
-
-            tri = get_triangle_vertices(i_f, i_b, dyn_state, dyn_info)
-            v0 = tri[:, 0]
-            v1 = tri[:, 1]
-            v2 = tri[:, 2]
-            closest = closest_point_on_triangle(probe_world, v0, v1, v2)
-            diff = probe_world - closest
-            d_sq = diff.dot(diff)
-            if d_sq < best_dist_sq:
-                d = qd.sqrt(d_sq)
-                fn = triangle_face_normal(v0, v1, v2)
-                # Sign: probe outside if (probe - closest) aligns with outward face normal.
-                sign_v = qd.select(diff.dot(fn) >= gs.qd_float(0.0), gs.qd_float(1.0), gs.qd_float(-1.0))
-                best_signed = d * sign_v
-                best_dist = d
-                best_dist_sq = d_sq
-        else:
-            if stack_idx < qd.static(_BVH_STACK_SIZE - 2):
-                node_stack[stack_idx] = node.left
-                node_stack[stack_idx + 1] = node.right
-                stack_idx += 2
-
-    return best_signed
-
-
-@qd.kernel(fastcache=False)
+# Fastcache stays off for a kernel taking a visitor or a target (see RaycastTarget)
+@qd.kernel
 def _kernel_elastomer_probe_depth_bvh(
-    probe_sensor_idx: qd.types.ndarray(),
-    links_idx: qd.types.ndarray(),
-    env_bvh_idx_a: qd.types.ndarray(),
-    env_bvh_idx_b: qd.types.ndarray(),
-    probe_positions_local: qd.types.ndarray(),
-    probe_radii: qd.types.ndarray(),
-    track_geom_mask: qd.types.ndarray(),
-    bvh_nodes_a: qd.template(),
-    bvh_morton_codes_a: qd.template(),
-    bvh_nodes_b: qd.template(),
-    bvh_morton_codes_b: qd.template(),
+    probes_sensor_idx: qd.types.ndarray(),
+    sensors_link_idx: qd.types.ndarray(),
+    probes_pos_local: qd.types.ndarray(),
+    probes_radius: qd.types.ndarray(),
     probe_depth_buf: qd.types.ndarray(),
-    dyn_state: array_class.DynState,
-    dyn_info: array_class.DynInfo,
-    max_query_dist: float,
-    is_split: qd.template(),
+    closest_query: qd.template(),
+    dyn_state: DynState,
+    query_dist_max: float,
 ):
     """
-    Per-probe contact depth from the rigid solver's collision BVH entries (folded when split), gated by
-    ``track_geom_mask``.
+    Per-probe contact depth from the closest triangle of the collision geoms of the rigid solver that
+    are candidates of the tracked geoms of its sensor (see ClosestTriangles).
 
     Mirrors ``_kernel_elastomer_probe_depth``'s output contract (write into ``probe_depth_buf``); the dilate
-    accumulator consumes the same buffer downstream.
+    accumulator consumes the same buffer downstream. A probe farther than ``query_dist_max`` from every candidate
+    triangle reads as outside.
     """
-    total_n_probes = probe_positions_local.shape[0]
-    n_batches = probe_depth_buf.shape[0]
+    total_n_probes = probes_pos_local.shape[0]
+    B = probe_depth_buf.shape[0]
 
-    for i_b, i_p in qd.ndrange(n_batches, total_n_probes):
-        if probe_radii[i_p] <= gs.qd_float(0.0):
+    for i_b, i_p in qd.ndrange(B, total_n_probes):
+        if probes_radius[i_p] <= gs.qd_float(0.0):
             probe_depth_buf[i_b, i_p] = gs.qd_float(0.0)
             continue
-        i_s = probe_sensor_idx[i_p]
-        sensor_link_idx = links_idx[i_s]
-        link_pos = dyn_state.links.pos[sensor_link_idx, i_b]
-        link_quat = dyn_state.links.quat[sensor_link_idx, i_b]
-        probe_local = func_vec3_at(i_p, probe_positions_local)
-        probe_world = link_pos + gu.qd_transform_by_quat(probe_local, link_quat)
-
-        signed = _func_elastomer_min_signed_dist_bvh(
-            env_bvh_idx_a[i_b],
-            i_b,
-            i_s,
-            probe_world,
-            bvh_nodes_a,
-            bvh_morton_codes_a,
-            track_geom_mask,
-            dyn_state,
-            dyn_info,
-            max_query_dist,
-        )
-        if is_split:
-            # The collision faces are partitioned over two trees (see RaycastContext.activate); |signed| is the
-            # distance the query minimizes, so the smaller magnitude is the globally nearest triangle's answer.
-            signed_b = _func_elastomer_min_signed_dist_bvh(
-                env_bvh_idx_b[i_b],
-                i_b,
-                i_s,
-                probe_world,
-                bvh_nodes_b,
-                bvh_morton_codes_b,
-                track_geom_mask,
-                dyn_state,
-                dyn_info,
-                max_query_dist,
-            )
-            if qd.abs(signed_b) < qd.abs(signed):
-                signed = signed_b
-        probe_depth_buf[i_b, i_p] = qd.max(gs.qd_float(0.0), -signed)
+        i_s = probes_sensor_idx[i_p]
+        i_l_sensor = sensors_link_idx[i_s]
+        link_pos = dyn_state.links.pos[i_l_sensor, i_b]
+        link_quat = dyn_state.links.quat[i_l_sensor, i_b]
+        probe_pos = link_pos + gu.qd_transform_by_quat(func_vec3_at(i_p, probes_pos_local), link_quat)
+        sd, _i_g_closest, _normal_closest = closest_query.func_closest(i_b, i_p, probe_pos, query_dist_max)
+        probe_depth_buf[i_b, i_p] = qd.max(gs.qd_float(0.0), -sd)
 
 
 @qd.kernel(fastcache=True)
 def _kernel_elastomer_probe_depth(
-    probe_sensor_idx: qd.types.ndarray(),
-    links_idx: qd.types.ndarray(),
-    sensor_track_geom_start: qd.types.ndarray(),
-    track_geom_idx: qd.types.ndarray(),
-    probe_positions_local: qd.types.ndarray(),
-    probe_radii: qd.types.ndarray(),
-    sensor_track_geom_n: qd.types.ndarray(),
-    track_geom_active_envs_mask: qd.types.ndarray(),
+    probes_sensor_idx: qd.types.ndarray(),
+    sensors_link_idx: qd.types.ndarray(),
+    sensors_track_geom_start: qd.types.ndarray(),
+    track_geoms_idx: qd.types.ndarray(),
+    probes_pos_local: qd.types.ndarray(),
+    probes_radius: qd.types.ndarray(),
+    sensors_n_track_geoms: qd.types.ndarray(),
+    track_geoms_is_active: qd.types.ndarray(),
     probe_depth_buf: qd.types.ndarray(),
-    dyn_state: array_class.DynState,
-    dyn_info: array_class.DynInfo,
-    collider_info: array_class.ColliderInfo,
+    dyn_state: DynState,
+    dyn_info: DynInfo,
+    sdf_info: SDFInfo,
 ):
     """Per-probe contact depth from track-geom SDF, parallel over (env, probe).
 
     Writes only ``probe_depth_buf``; dilate accumulation is split into a separate target-major kernel that runs
     without atomics.
     """
-    total_n_probes = probe_positions_local.shape[0]
-    n_batches = probe_depth_buf.shape[0]
+    total_n_probes = probes_pos_local.shape[0]
+    B = probe_depth_buf.shape[0]
 
-    for i_b, i_p in qd.ndrange(n_batches, total_n_probes):
+    for i_b, i_p in qd.ndrange(B, total_n_probes):
         # Inactive filler probe: no SDF query, contributes no dilation.
-        if probe_radii[i_p] <= gs.qd_float(0.0):
+        if probes_radius[i_p] <= gs.qd_float(0.0):
             probe_depth_buf[i_b, i_p] = gs.qd_float(0.0)
             continue
-        i_s = probe_sensor_idx[i_p]
-        sensor_link_idx = links_idx[i_s]
-        link_pos = dyn_state.links.pos[sensor_link_idx, i_b]
-        link_quat = dyn_state.links.quat[sensor_link_idx, i_b]
-        probe_local = func_vec3_at(i_p, probe_positions_local)
-        probe_world = link_pos + gu.qd_transform_by_quat(probe_local, link_quat)
+        i_s = probes_sensor_idx[i_p]
+        i_l_sensor = sensors_link_idx[i_s]
+        link_pos = dyn_state.links.pos[i_l_sensor, i_b]
+        link_quat = dyn_state.links.quat[i_l_sensor, i_b]
+        probe_pos_local = func_vec3_at(i_p, probes_pos_local)
+        probe_pos = link_pos + gu.qd_transform_by_quat(probe_pos_local, link_quat)
 
-        min_sdf = _func_elastomer_min_sdf_over_active_geoms(
+        sd_min = _func_elastomer_min_sdf_over_active_geoms(
             i_b,
-            sensor_track_geom_start[i_s],
-            track_geom_idx,
-            probe_world,
-            sensor_track_geom_n[i_s],
-            track_geom_active_envs_mask,
+            sensors_track_geom_start[i_s],
+            track_geoms_idx,
+            probe_pos,
+            sensors_n_track_geoms[i_s],
+            track_geoms_is_active,
             dyn_state,
             dyn_info,
-            collider_info,
+            sdf_info,
         )
 
-        probe_depth_buf[i_b, i_p] = qd.max(gs.qd_float(0.0), -min_sdf)
+        probe_depth_buf[i_b, i_p] = qd.max(gs.qd_float(0.0), -sd_min)
 
 
 @qd.kernel(fastcache=True)
 def _kernel_elastomer_dilate_accumulate(
-    probe_sensor_idx: qd.types.ndarray(),
-    sensor_cache_start: qd.types.ndarray(),
-    sensor_probe_start: qd.types.ndarray(),
-    use_grid_fft: qd.types.ndarray(),
-    probe_positions_local: qd.types.ndarray(),
-    probe_local_normal: qd.types.ndarray(),
-    probe_radii: qd.types.ndarray(),
-    n_probes_per_sensor: qd.types.ndarray(),
+    probes_sensor_idx: qd.types.ndarray(),
+    sensors_cache_start: qd.types.ndarray(),
+    sensors_probe_start: qd.types.ndarray(),
+    sensors_is_grid_fft: qd.types.ndarray(),
+    probes_pos_local: qd.types.ndarray(),
+    probes_normal_local: qd.types.ndarray(),
+    probes_radius: qd.types.ndarray(),
+    sensors_n_probes: qd.types.ndarray(),
     lambda_d: qd.types.ndarray(),
     dilate_scale: qd.types.ndarray(),
     normal_exponent: qd.types.ndarray(),
@@ -1285,471 +1157,306 @@ def _kernel_elastomer_dilate_accumulate(
     is an OVERWRITE because output was pre-zeroed at step start and no other writer touches a non-grid sensor's range
     before shear-accumulate.
     """
-    total_n_probes = probe_positions_local.shape[0]
-    n_batches = probe_depth_buf.shape[0]
+    total_n_probes = probes_pos_local.shape[0]
+    B = probe_depth_buf.shape[0]
 
-    for i_b, i_p in qd.ndrange(n_batches, total_n_probes):
-        i_s = probe_sensor_idx[i_p]
-        if use_grid_fft[i_s]:
+    for i_b, i_p in qd.ndrange(B, total_n_probes):
+        i_s = probes_sensor_idx[i_p]
+        if sensors_is_grid_fft[i_s]:
             continue
-        n_probes = n_probes_per_sensor[i_s]
-        probe_start = sensor_probe_start[i_s]
-        cache_start = sensor_cache_start[i_s]
+        n_probes = sensors_n_probes[i_s]
+        i_p_start = sensors_probe_start[i_s]
+        i_cache_start = sensors_cache_start[i_s]
         lam = lambda_d[i_s]
         scale = dilate_scale[i_s]
-        n_exp = normal_exponent[i_s]
-        comp = compressibility[i_s]
-        eps = dilation_reg[i_s]
-        _i_p = i_p - probe_start
+        normal_exponent_i = normal_exponent[i_s]
+        compressibility_i = compressibility[i_s]
+        dilation_reg_i = dilation_reg[i_s]
+        i_p_ = i_p - i_p_start
 
         # Inactive filler probe: reads zero, no dilation accumulated.
-        if probe_radii[i_p] <= gs.qd_float(0.0):
-            for k in qd.static(range(3)):
-                output[cache_start + _i_p * 3 + k, i_b] = gs.qd_float(0.0)
+        if probes_radius[i_p] <= gs.qd_float(0.0):
+            for i in qd.static(range(3)):
+                output[i_cache_start + i_p_ * 3 + i, i_b] = gs.qd_float(0.0)
             continue
 
-        target_local = func_vec3_at(i_p, probe_positions_local)
-        target_normal = func_vec3_at(i_p, probe_local_normal)
+        target_local = func_vec3_at(i_p, probes_pos_local)
+        target_normal = func_vec3_at(i_p, probes_normal_local)
 
-        acc = qd.Vector.zero(gs.qd_float, 3)
-        for j in range(n_probes):
-            j_p = probe_start + j
+        disp = qd.Vector.zero(gs.qd_float, 3)
+        for j_p_ in range(n_probes):
+            j_p = i_p_start + j_p_
             src_depth = probe_depth_buf[i_b, j_p]
             if src_depth <= gs.qd_float(0.0):
                 continue
             contribution = _func_elastomer_direct_dilate_contribution(
-                func_vec3_at(j_p, probe_positions_local),
+                func_vec3_at(j_p, probes_pos_local),
                 target_local,
                 target_normal,
                 src_depth,
                 lam,
                 scale,
-                n_exp,
-                comp,
-                eps,
+                normal_exponent_i,
+                compressibility_i,
+                dilation_reg_i,
             )
-            for k in qd.static(range(3)):
-                acc[k] = acc[k] + contribution[k]
+            for i in qd.static(range(3)):
+                disp[i] = disp[i] + contribution[i]
 
-        for k in qd.static(range(3)):
-            output[cache_start + _i_p * 3 + k, i_b] = acc[k]
+        for i in qd.static(range(3)):
+            output[i_cache_start + i_p_ * 3 + i, i_b] = disp[i]
+
+
+@qd.data_oriented
+class SurfacePoints:
+    """The visitor of the active points of a tree inside a box, writing their surface state from their signed distance
+    to the elastomer geoms of their sensor.
+
+    The query is the box of the points in the frame of the tree with the poses and the search radius the visits need
+    (see Query), the query index being the sensor. It reads the tracked points (see PointCloudPoints) and the elastomer
+    geoms of each sensor (see ElastomerGeoms), and writes the state of the points it visits (see SurfaceState). The
+    signed distance comes from the closest triangle of the elastomer geoms with `closest_query`, and from their signed
+    distance fields otherwise.
+    """
+
+    is_instance_level = False
+
+    def __init__(
+        self,
+        points: PointCloudPoints,
+        elastomer_geoms: ElastomerGeoms,
+        surface: SurfaceState,
+        dyn_state: DynState,
+        dyn_info: DynInfo,
+        sdf_info: SDFInfo | None,
+        closest_query: ClosestQuery | None,
+    ) -> None:
+        self.points = points
+        self.elastomer_geoms = elastomer_geoms
+        self.surface = surface
+        self.dyn_state = dyn_state
+        self.dyn_info = dyn_info
+        self.sdf_info = sdf_info
+        self.closest_query = closest_query
+        self.is_raycast = closest_query is not None
+        # The box in the frame of the tree, the poses in the world of the tracked link of the tree and of the link of
+        # the sensor, and the radius of the closest-point search
+        self.Query = qd.types.struct(
+            aabb_min=qd.types.vector(3, gs.qd_float),
+            aabb_max=qd.types.vector(3, gs.qd_float),
+            track_pos=qd.types.vector(3, gs.qd_float),
+            track_quat=qd.types.vector(4, gs.qd_float),
+            sensor_pos=qd.types.vector(3, gs.qd_float),
+            sensor_quat=qd.types.vector(4, gs.qd_float),
+            radius=gs.qd_float,
+        )
+
+    @qd.func
+    def func_is_node_hit(
+        self,
+        i_b: int,
+        i_query: int,
+        i_node: int,
+        node_min: qd.types.vector(3),
+        node_max: qd.types.vector(3),
+        query,
+        bound: float,
+    ) -> bool:
+        return func_aabb_intersects_aabb(node_min, node_max, query.aabb_min, query.aabb_max)
+
+    @qd.func
+    def func_visit_leaf(self, i_b: int, i_query: int, i_inst: int, i_elem: int, query, bound: float) -> float:
+        if self.points.is_active[i_elem, i_b]:
+            self.surface.is_candidate[i_elem, i_b] = True
+            point_world = gu.qd_transform_by_trans_quat(self.points.pos_link[i_elem], query.track_pos, query.track_quat)
+            point_sensor = gu.qd_inv_transform_by_trans_quat(point_world, query.sensor_pos, query.sensor_quat)
+            self.surface.pos_sensor[i_elem, i_b] = point_sensor
+            sd_min = gs.qd_float(0.0)
+            if qd.static(self.is_raycast):
+                sd_min, _i_g_closest, _normal_closest = self.closest_query.func_closest(
+                    i_b, i_elem, point_world, radius=query.radius
+                )
+            else:
+                sd_min = _func_elastomer_min_sdf_over_active_geoms(
+                    i_b,
+                    self.elastomer_geoms.sensors_geom_start[i_query],
+                    self.elastomer_geoms.geoms_idx,
+                    point_world,
+                    self.elastomer_geoms.sensors_n_geoms[i_query],
+                    self.elastomer_geoms.geoms_is_active,
+                    self.dyn_state,
+                    self.dyn_info,
+                    self.sdf_info,
+                )
+            self.surface.depth[i_elem, i_b] = qd.max(0.0, -sd_min)
+            _func_elastomer_update_surface_anchor(
+                i_b,
+                i_elem,
+                sd_min,
+                point_sensor,
+                self.elastomer_geoms.sensors_sd_enter[i_query],
+                self.elastomer_geoms.sensors_sd_exit[i_query],
+                self.surface,
+            )
+        return bound
+
+
+# Fastcache stays off for a kernel taking a visitor or a target (see RaycastTarget)
+@qd.kernel
+def _kernel_elastomer_surface_state(
+    sensors_link_idx: qd.types.ndarray(),
+    trees_sensor_idx: qd.types.ndarray(),
+    bvh: SensorTrees,
+    surface_query: qd.template(),
+    dyn_state: DynState,
+    aabb_margin: float,
+    query_dist_max: float,
+):
+    """Write the surface state of the active points near the elastomer geoms of their sensor in every environment,
+    the state of the other points being released.
+
+    The box of the points of each tree is the union of the boxes of the active elastomer geoms of its sensor, grown by
+    its release threshold and a margin so that any point whose signed distance lies below that threshold is inside,
+    then taken into the frame of the tracked link of the tree (see SurfacePoints).
+    """
+    for i_o, i_b in qd.ndrange(
+        surface_query.surface.is_candidate.shape[0], surface_query.surface.is_candidate.shape[1]
+    ):
+        surface_query.surface.is_candidate[i_o, i_b] = False
+
+    for i_b, i_tree in qd.ndrange(surface_query.surface.is_candidate.shape[1], trees_sensor_idx.shape[0]):
+        i_s = trees_sensor_idx[i_tree]
+        world_min = qd.Vector([qd.math.inf, qd.math.inf, qd.math.inf], dt=gs.qd_float)
+        world_max = -world_min
+        is_any_active = False
+        i_g_start = surface_query.elastomer_geoms.sensors_geom_start[i_s]
+        for i_g_ in range(i_g_start, i_g_start + surface_query.elastomer_geoms.sensors_n_geoms[i_s]):
+            if surface_query.elastomer_geoms.geoms_is_active[i_g_, i_b]:
+                i_g = surface_query.elastomer_geoms.geoms_idx[i_g_]
+                world_min = qd.min(world_min, dyn_state.geoms.aabb_min[i_g, i_b])
+                world_max = qd.max(world_max, dyn_state.geoms.aabb_max[i_g, i_b])
+                is_any_active = True
+        if is_any_active:
+            query_margin = surface_query.elastomer_geoms.sensors_sd_exit[i_s] + aabb_margin
+            i_l_track = bvh.trees_link_idx[i_tree]
+            track_pos = dyn_state.links.pos[i_l_track, i_b]
+            track_quat = dyn_state.links.quat[i_l_track, i_b]
+            track_quat_inv = gu.qd_inv_quat(track_quat)
+            query_min, query_max = gu.qd_transform_aabb(
+                world_min - query_margin,
+                world_max + query_margin,
+                trans=-gu.qd_transform_by_quat(track_pos, track_quat_inv),
+                quat=track_quat_inv,
+            )
+            i_l_sensor = sensors_link_idx[i_s]
+            i_node_root = bvh.trees.trees_root_idx[i_tree]
+            leaf_offset = bvh.trees.trees_leaf_offset[i_tree]
+            func_bvh_traverse(
+                i_b,
+                i_s,
+                i_node_root,
+                leaf_offset,
+                leaf_base=0,
+                query=surface_query.Query(
+                    aabb_min=query_min,
+                    aabb_max=query_max,
+                    track_pos=track_pos,
+                    track_quat=track_quat,
+                    sensor_pos=dyn_state.links.pos[i_l_sensor, i_b],
+                    sensor_quat=dyn_state.links.quat[i_l_sensor, i_b],
+                    radius=query_dist_max,
+                ),
+                bound=0.0,
+                tree=bvh.trees.tree,
+                visitor=surface_query,
+            )
+
+    # The anchor of a point left out this step is released
+    for i_o, i_b in qd.ndrange(
+        surface_query.surface.is_candidate.shape[0], surface_query.surface.is_candidate.shape[1]
+    ):
+        if not surface_query.surface.is_candidate[i_o, i_b]:
+            surface_query.surface.is_anchored[i_o, i_b] = False
+            surface_query.surface.anchor_pos_sensor[i_o, i_b] = qd.Vector.zero(gs.qd_float, 3)
 
 
 @qd.kernel(fastcache=True)
-def _kernel_elastomer_surface_state_bvh(
-    links_idx: qd.types.ndarray(),
-    sensor_elastomer_geom_start: qd.types.ndarray(),
-    elastomer_geom_idx: qd.types.ndarray(),
-    bvh_chunk_sensor_idx: qd.types.ndarray(),
-    sensor_elastomer_geom_n: qd.types.ndarray(),
-    elastomer_geom_active_envs_mask: qd.types.ndarray(),
-    bvh: ChunkedBVHData,
-    pc_pos_link: qd.types.ndarray(),
-    pc_active_envs_mask: qd.types.ndarray(),
-    sdf_enter: qd.types.ndarray(),
-    sdf_exit: qd.types.ndarray(),
-    surface_pos_sensor_buf: qd.types.ndarray(),
-    surface_entry_pos_sensor_buf: qd.types.ndarray(),
-    surface_depth_buf: qd.types.ndarray(),
-    surface_initialized_buf: qd.types.ndarray(),
-    surface_candidate_buf: qd.types.ndarray(),
-    dyn_state: array_class.DynState,
-    dyn_info: array_class.DynInfo,
-    collider_info: array_class.ColliderInfo,
-    aabb_margin: float,
-    bvh_stack_size: qd.template(),
-):
-    """Per-(env, chunk): compute the chunk-local query AABB in registers, BVH-traverse, and write
-    per-candidate surface state.
-
-    The AABB fill and BVH traversal share one kernel so the AABB stays in thread-local state instead of
-    round-tripping through a (B, n_chunks, 3) buffer. No probe work happens here -- the shear contribution is
-    accumulated in a separate target-major kernel that reads surface_pos_sensor_buf / surface_depth_buf /
-    surface_entry_pos_sensor_buf.
-    """
-    n_batches = surface_pos_sensor_buf.shape[0]
-    n_chunks = bvh_chunk_sensor_idx.shape[0]
-
-    for i_b, i_c in qd.ndrange(n_batches, n_chunks):
-        i_s = bvh_chunk_sensor_idx[i_c]
-
-        # 1) Build the world-space elastomer-geom union AABB for sensor i_s, env i_b.
-        wmin = qd.Vector([gs.qd_float(qd.math.inf), gs.qd_float(qd.math.inf), gs.qd_float(qd.math.inf)], dt=gs.qd_float)
-        wmax = qd.Vector(
-            [gs.qd_float(-qd.math.inf), gs.qd_float(-qd.math.inf), gs.qd_float(-qd.math.inf)], dt=gs.qd_float
-        )
-        any_active = False
-        gm_start = sensor_elastomer_geom_start[i_s]
-        gm_n = sensor_elastomer_geom_n[i_s]
-        for i_gm in range(gm_start, gm_start + gm_n):
-            if not elastomer_geom_active_envs_mask[i_gm, i_b]:
-                continue
-            i_g = elastomer_geom_idx[i_gm]
-            gmin = dyn_state.geoms.aabb_min[i_g, i_b]
-            gmax = dyn_state.geoms.aabb_max[i_g, i_b]
-            for k in qd.static(range(3)):
-                if gmin[k] < wmin[k]:
-                    wmin[k] = gmin[k]
-                if gmax[k] > wmax[k]:
-                    wmax[k] = gmax[k]
-            any_active = True
-
-        if not any_active:
-            continue
-
-        # 2) Expand by sdf_exit + margin so any point with sdf <= sdf_exit (the surface-state
-        # exit threshold) is inside the AABB.
-        expand = sdf_exit[i_s] + gs.qd_float(aabb_margin)
-        for k in qd.static(range(3)):
-            wmin[k] = wmin[k] - expand
-            wmax[k] = wmax[k] + expand
-
-        # 3) Transform 8 corners into the chunk's tracked-link local frame to get qmin/qmax.
-        track_link_idx = bvh.chunk_link_idx[i_c]
-        track_pos = dyn_state.links.pos[track_link_idx, i_b]
-        track_quat = dyn_state.links.quat[track_link_idx, i_b]
-        qmin = qd.Vector([gs.qd_float(qd.math.inf), gs.qd_float(qd.math.inf), gs.qd_float(qd.math.inf)], dt=gs.qd_float)
-        qmax = qd.Vector(
-            [gs.qd_float(-qd.math.inf), gs.qd_float(-qd.math.inf), gs.qd_float(-qd.math.inf)], dt=gs.qd_float
-        )
-        for cx in qd.static(range(2)):
-            for cy in qd.static(range(2)):
-                for cz in qd.static(range(2)):
-                    cw_x = wmax[0] if cx == 1 else wmin[0]
-                    cw_y = wmax[1] if cy == 1 else wmin[1]
-                    cw_z = wmax[2] if cz == 1 else wmin[2]
-                    corner_world = qd.Vector([cw_x, cw_y, cw_z], dt=gs.qd_float)
-                    corner_link = gu.qd_inv_transform_by_trans_quat(corner_world, track_pos, track_quat)
-                    for k in qd.static(range(3)):
-                        if corner_link[k] < qmin[k]:
-                            qmin[k] = corner_link[k]
-                        if corner_link[k] > qmax[k]:
-                            qmax[k] = corner_link[k]
-
-        # 4) BVH-traverse the chunk with the chunk-local query AABB. For each visited active point:
-        # mark candidate, write point_sensor / depth, run anchor (enter/exit hysteresis).
-        sensor_link_idx = links_idx[i_s]
-        sensor_pos = dyn_state.links.pos[sensor_link_idx, i_b]
-        sensor_quat = dyn_state.links.quat[sensor_link_idx, i_b]
-
-        stack = qd.Vector.zero(gs.qd_int, qd.static(bvh_stack_size))
-        stack[0] = bvh.chunk_node_start[i_c]
-        stack_idx = 1
-
-        while stack_idx > 0:
-            stack_idx -= 1
-            n = stack[stack_idx]
-            bmin = func_vec3_at(n, bvh.node_min)
-            bmax = func_vec3_at(n, bvh.node_max)
-            if not func_aabb_intersects_aabb(bmin, bmax, qmin, qmax):
-                continue
-            left = bvh.node_left[n]
-            if left == -1:
-                pstart = bvh.node_leaf_start[n]
-                pn = bvh.node_leaf_count[n]
-                for j in range(pn):
-                    i_o = bvh.leaf_elem_idx[pstart + j]
-                    if not pc_active_envs_mask[i_o, i_b]:
-                        continue
-                    surface_candidate_buf[i_b, i_o] = True
-
-                    point_link = func_vec3_at(i_o, pc_pos_link)
-                    point_world = track_pos + gu.qd_transform_by_quat(point_link, track_quat)
-                    point_sensor = gu.qd_inv_transform_by_trans_quat(point_world, sensor_pos, sensor_quat)
-                    for k in qd.static(range(3)):
-                        surface_pos_sensor_buf[i_b, i_o, k] = point_sensor[k]
-
-                    min_sdf = _func_elastomer_min_sdf_over_active_geoms(
-                        i_b,
-                        sensor_elastomer_geom_start[i_s],
-                        elastomer_geom_idx,
-                        point_world,
-                        sensor_elastomer_geom_n[i_s],
-                        elastomer_geom_active_envs_mask,
-                        dyn_state,
-                        dyn_info,
-                        collider_info,
-                    )
-
-                    surface_depth_buf[i_b, i_o] = qd.max(gs.qd_float(0.0), -min_sdf)
-
-                    _func_elastomer_update_surface_anchor(
-                        i_b,
-                        i_o,
-                        min_sdf,
-                        point_sensor,
-                        sdf_enter[i_s],
-                        sdf_exit[i_s],
-                        surface_entry_pos_sensor_buf,
-                        surface_initialized_buf,
-                    )
-            else:
-                right = bvh.node_right[n]
-                # Median split bounds depth at log2(N / leaf_size) << BVH_STACK_SIZE; the guard mirrors the
-                # global rigid-BVH kernel so a future build strategy can't silently overflow the stack.
-                if stack_idx < qd.static(bvh_stack_size - 2):
-                    stack[stack_idx] = left
-                    stack[stack_idx + 1] = right
-                    stack_idx += 2
-
-
-@qd.kernel(fastcache=False)
-def _kernel_elastomer_surface_state_via_global_bvh(
-    links_idx: qd.types.ndarray(),
-    env_bvh_idx_a: qd.types.ndarray(),
-    env_bvh_idx_b: qd.types.ndarray(),
-    sensor_elastomer_geom_start: qd.types.ndarray(),
-    elastomer_geom_idx: qd.types.ndarray(),
-    bvh_chunk_sensor_idx: qd.types.ndarray(),
-    sensor_elastomer_geom_n: qd.types.ndarray(),
-    elastomer_geom_active_envs_mask: qd.types.ndarray(),
-    elastomer_candidate_geom_mask: qd.types.ndarray(),
-    bvh: ChunkedBVHData,
-    pc_pos_link: qd.types.ndarray(),
-    pc_active_envs_mask: qd.types.ndarray(),
-    sdf_enter: qd.types.ndarray(),
-    sdf_exit: qd.types.ndarray(),
-    global_bvh_nodes_a: qd.template(),
-    global_bvh_morton_codes_a: qd.template(),
-    global_bvh_nodes_b: qd.template(),
-    global_bvh_morton_codes_b: qd.template(),
-    surface_pos_sensor_buf: qd.types.ndarray(),
-    surface_entry_pos_sensor_buf: qd.types.ndarray(),
-    surface_depth_buf: qd.types.ndarray(),
-    surface_initialized_buf: qd.types.ndarray(),
-    surface_candidate_buf: qd.types.ndarray(),
-    dyn_state: array_class.DynState,
-    dyn_info: array_class.DynInfo,
-    aabb_margin: float,
-    max_query_dist: float,
-    is_split: qd.template(),
-):
-    """
-    Raycast variant of ``_kernel_elastomer_surface_state_bvh``.
-
-    Same outer (env, chunk) traversal over the point-cloud BVH per tracked link, but the inner signed-distance query
-    at each PC point uses ``_func_elastomer_min_signed_dist_bvh`` over the rigid solver's collision BVH entries
-    (folded when split, gated by ``elastomer_candidate_geom_mask``) instead of the analytic SDF. Output contract matches the SDF variant so the
-    dilate / shear pipeline downstream is unchanged.
-    """
-    n_batches = surface_pos_sensor_buf.shape[0]
-    n_chunks = bvh_chunk_sensor_idx.shape[0]
-
-    for i_b, i_c in qd.ndrange(n_batches, n_chunks):
-        i_s = bvh_chunk_sensor_idx[i_c]
-
-        wmin = qd.Vector([gs.qd_float(qd.math.inf), gs.qd_float(qd.math.inf), gs.qd_float(qd.math.inf)], dt=gs.qd_float)
-        wmax = qd.Vector(
-            [gs.qd_float(-qd.math.inf), gs.qd_float(-qd.math.inf), gs.qd_float(-qd.math.inf)], dt=gs.qd_float
-        )
-        any_active = False
-        gm_start = sensor_elastomer_geom_start[i_s]
-        gm_n = sensor_elastomer_geom_n[i_s]
-        for i_gm in range(gm_start, gm_start + gm_n):
-            if not elastomer_geom_active_envs_mask[i_gm, i_b]:
-                continue
-            i_g = elastomer_geom_idx[i_gm]
-            gmin = dyn_state.geoms.aabb_min[i_g, i_b]
-            gmax = dyn_state.geoms.aabb_max[i_g, i_b]
-            for k in qd.static(range(3)):
-                if gmin[k] < wmin[k]:
-                    wmin[k] = gmin[k]
-                if gmax[k] > wmax[k]:
-                    wmax[k] = gmax[k]
-            any_active = True
-
-        if not any_active:
-            continue
-
-        expand = sdf_exit[i_s] + gs.qd_float(aabb_margin)
-        for k in qd.static(range(3)):
-            wmin[k] = wmin[k] - expand
-            wmax[k] = wmax[k] + expand
-
-        track_link_idx = bvh.chunk_link_idx[i_c]
-        track_pos = dyn_state.links.pos[track_link_idx, i_b]
-        track_quat = dyn_state.links.quat[track_link_idx, i_b]
-        qmin = qd.Vector([gs.qd_float(qd.math.inf), gs.qd_float(qd.math.inf), gs.qd_float(qd.math.inf)], dt=gs.qd_float)
-        qmax = qd.Vector(
-            [gs.qd_float(-qd.math.inf), gs.qd_float(-qd.math.inf), gs.qd_float(-qd.math.inf)], dt=gs.qd_float
-        )
-        for cx in qd.static(range(2)):
-            for cy in qd.static(range(2)):
-                for cz in qd.static(range(2)):
-                    cw_x = wmax[0] if cx == 1 else wmin[0]
-                    cw_y = wmax[1] if cy == 1 else wmin[1]
-                    cw_z = wmax[2] if cz == 1 else wmin[2]
-                    corner_world = qd.Vector([cw_x, cw_y, cw_z], dt=gs.qd_float)
-                    corner_link = gu.qd_inv_transform_by_trans_quat(corner_world, track_pos, track_quat)
-                    for k in qd.static(range(3)):
-                        if corner_link[k] < qmin[k]:
-                            qmin[k] = corner_link[k]
-                        if corner_link[k] > qmax[k]:
-                            qmax[k] = corner_link[k]
-
-        sensor_link_idx = links_idx[i_s]
-        sensor_pos = dyn_state.links.pos[sensor_link_idx, i_b]
-        sensor_quat = dyn_state.links.quat[sensor_link_idx, i_b]
-
-        stack = qd.Vector.zero(gs.qd_int, qd.static(BVH_STACK_SIZE))
-        stack[0] = bvh.chunk_node_start[i_c]
-        stack_idx = 1
-
-        while stack_idx > 0:
-            stack_idx -= 1
-            n = stack[stack_idx]
-            bmin = func_vec3_at(n, bvh.node_min)
-            bmax = func_vec3_at(n, bvh.node_max)
-            if not func_aabb_intersects_aabb(bmin, bmax, qmin, qmax):
-                continue
-            left = bvh.node_left[n]
-            if left == -1:
-                pstart = bvh.node_leaf_start[n]
-                pn = bvh.node_leaf_count[n]
-                for j in range(pn):
-                    i_o = bvh.leaf_elem_idx[pstart + j]
-                    if not pc_active_envs_mask[i_o, i_b]:
-                        continue
-                    surface_candidate_buf[i_b, i_o] = True
-
-                    point_link = func_vec3_at(i_o, pc_pos_link)
-                    point_world = track_pos + gu.qd_transform_by_quat(point_link, track_quat)
-                    point_sensor = gu.qd_inv_transform_by_trans_quat(point_world, sensor_pos, sensor_quat)
-                    for k in qd.static(range(3)):
-                        surface_pos_sensor_buf[i_b, i_o, k] = point_sensor[k]
-
-                    min_sdf = _func_elastomer_min_signed_dist_bvh(
-                        env_bvh_idx_a[i_b],
-                        i_b,
-                        i_s,
-                        point_world,
-                        global_bvh_nodes_a,
-                        global_bvh_morton_codes_a,
-                        elastomer_candidate_geom_mask,
-                        dyn_state,
-                        dyn_info,
-                        max_query_dist,
-                    )
-                    if is_split:
-                        # See _kernel_elastomer_probe_depth_bvh for the two-tree fold.
-                        min_sdf_b = _func_elastomer_min_signed_dist_bvh(
-                            env_bvh_idx_b[i_b],
-                            i_b,
-                            i_s,
-                            point_world,
-                            global_bvh_nodes_b,
-                            global_bvh_morton_codes_b,
-                            elastomer_candidate_geom_mask,
-                            dyn_state,
-                            dyn_info,
-                            max_query_dist,
-                        )
-                        if qd.abs(min_sdf_b) < qd.abs(min_sdf):
-                            min_sdf = min_sdf_b
-
-                    surface_depth_buf[i_b, i_o] = qd.max(gs.qd_float(0.0), -min_sdf)
-
-                    _func_elastomer_update_surface_anchor(
-                        i_b,
-                        i_o,
-                        min_sdf,
-                        point_sensor,
-                        sdf_enter[i_s],
-                        sdf_exit[i_s],
-                        surface_entry_pos_sensor_buf,
-                        surface_initialized_buf,
-                    )
-            else:
-                right = bvh.node_right[n]
-                # Median split bounds depth at log2(N / leaf_size) << BVH_STACK_SIZE; the guard mirrors the
-                # global rigid-BVH kernel so a future build strategy can't silently overflow the stack.
-                if stack_idx < qd.static(BVH_STACK_SIZE - 2):
-                    stack[stack_idx] = left
-                    stack[stack_idx + 1] = right
-                    stack_idx += 2
+def _kernel_elastomer_reset_surface(envs_idx: qd.types.ndarray(), surface: SurfaceState):
+    for i_o, i_b_ in qd.ndrange(surface.is_anchored.shape[0], envs_idx.shape[0]):
+        i_b = envs_idx[i_b_]
+        surface.is_anchored[i_o, i_b] = False
 
 
 @qd.kernel(fastcache=True)
 def _kernel_elastomer_shear_accumulate(
-    probe_sensor_idx: qd.types.ndarray(),
-    sensor_cache_start: qd.types.ndarray(),
-    sensor_probe_start: qd.types.ndarray(),
-    sensor_pc_start: qd.types.ndarray(),
+    probes_sensor_idx: qd.types.ndarray(),
+    sensors_cache_start: qd.types.ndarray(),
+    sensors_probe_start: qd.types.ndarray(),
+    sensors_pc_start: qd.types.ndarray(),
     shear_active_pc_idx: qd.types.ndarray(),
-    probe_positions_local: qd.types.ndarray(),
-    probe_local_normal: qd.types.ndarray(),
-    probe_radii: qd.types.ndarray(),
+    probes_pos_local: qd.types.ndarray(),
+    probes_normal_local: qd.types.ndarray(),
+    probes_radius: qd.types.ndarray(),
     lambda_s: qd.types.ndarray(),
     shear_scale: qd.types.ndarray(),
-    surface_pos_sensor_buf: qd.types.ndarray(),
-    surface_entry_pos_sensor_buf: qd.types.ndarray(),
-    surface_depth_buf: qd.types.ndarray(),
     shear_active_pc_count: qd.types.ndarray(),
     output: qd.types.ndarray(),
+    surface: SurfaceState,
     eps: float,
 ):
     """Target-major shear accumulator: per (env, target_probe), iterate over the sensor's compact active surface-point
     index and sum Gaussian contributions into a register, then += the result into ``output``.
 
     No atomic_add (each (i_b, i_p) thread owns its output slot). Consumes the compact index produced by
-    ``_build_shear_active_pc_index`` (must run after the surface-state kernel AND after the post-kernel
-    ``surface_initialized_buf &= candidate`` cleanup). Inner-loop cost is O(active_count[i_b, i_s]) rather than
-    O(sensor_pc_n[i_s]), so the kernel scales with contact density rather than total point-cloud size.
+    ``_build_shear_active_pc_index`` (must run after the surface-state kernel). Inner-loop cost is
+    O(active_count[i_b, i_s]) rather than O(sensor_pc_n[i_s]), so the kernel scales with contact density rather than
+    total point-cloud size.
     """
-    total_n_probes = probe_positions_local.shape[0]
-    n_batches = surface_pos_sensor_buf.shape[0]
+    total_n_probes = probes_pos_local.shape[0]
+    B = surface.depth.shape[1]
 
-    for i_b, i_p in qd.ndrange(n_batches, total_n_probes):
-        i_s = probe_sensor_idx[i_p]
+    for i_b, i_p in qd.ndrange(B, total_n_probes):
+        i_s = probes_sensor_idx[i_p]
         scale = shear_scale[i_s]
         if scale <= gs.qd_float(0.0):
             continue
         # Inactive filler probe: dilate already wrote 0 to this output slot.
-        if probe_radii[i_p] <= gs.qd_float(0.0):
+        if probes_radius[i_p] <= gs.qd_float(0.0):
             continue
         lam = lambda_s[i_s]
-        cache_start = sensor_cache_start[i_s]
-        _i_p = i_p - sensor_probe_start[i_s]
-        pc_start = sensor_pc_start[i_s]
+        i_cache_start = sensors_cache_start[i_s]
+        i_p_ = i_p - sensors_probe_start[i_s]
+        i_o_start = sensors_pc_start[i_s]
         n_active = shear_active_pc_count[i_b, i_s]
 
-        probe_local = func_vec3_at(i_p, probe_positions_local)
-        probe_normal = func_vec3_at(i_p, probe_local_normal)
+        probe_pos_local = func_vec3_at(i_p, probes_pos_local)
+        probe_normal = func_vec3_at(i_p, probes_normal_local)
 
-        acc = qd.Vector.zero(gs.qd_float, 3)
-        for j in range(n_active):
-            i_o = shear_active_pc_idx[i_b, pc_start + j]
-            depth = surface_depth_buf[i_b, i_o]
+        disp = qd.Vector.zero(gs.qd_float, 3)
+        for i_o_ in range(n_active):
+            i_o = shear_active_pc_idx[i_b, i_o_start + i_o_]
+            depth = surface.depth[i_o, i_b]
             if depth <= eps:
                 continue
-            point_sensor = qd.Vector(
-                [
-                    surface_pos_sensor_buf[i_b, i_o, 0],
-                    surface_pos_sensor_buf[i_b, i_o, 1],
-                    surface_pos_sensor_buf[i_b, i_o, 2],
-                ],
-                dt=gs.qd_float,
-            )
-            entry = qd.Vector(
-                [
-                    surface_entry_pos_sensor_buf[i_b, i_o, 0],
-                    surface_entry_pos_sensor_buf[i_b, i_o, 1],
-                    surface_entry_pos_sensor_buf[i_b, i_o, 2],
-                ],
-                dt=gs.qd_float,
-            )
             contribution = _func_elastomer_direct_shear_contribution(
-                point_sensor, entry, probe_local, probe_normal, depth, lam, scale, eps
+                surface.pos_sensor[i_o, i_b],
+                surface.anchor_pos_sensor[i_o, i_b],
+                probe_pos_local,
+                probe_normal,
+                depth,
+                lam,
+                scale,
+                eps,
             )
-            for k in qd.static(range(3)):
-                acc[k] = acc[k] + contribution[k]
+            for i in qd.static(range(3)):
+                disp[i] = disp[i] + contribution[i]
 
-        for k in qd.static(range(3)):
-            output[cache_start + _i_p * 3 + k, i_b] = output[cache_start + _i_p * 3 + k, i_b] + acc[k]
+        for i in qd.static(range(3)):
+            output[i_cache_start + i_p_ * 3 + i, i_b] = output[i_cache_start + i_p_ * 3 + i, i_b] + disp[i]
 
 
 def _build_shear_active_pc_index(
-    surface_initialized_buf: torch.Tensor,
+    surface_is_anchored_buf: torch.Tensor,
     sensor_pc_start: torch.Tensor,
     sensor_pc_n: torch.Tensor,
     shear_scale: torch.Tensor,
@@ -1762,7 +1469,7 @@ def _build_shear_active_pc_index(
     Mutates ``active_pc_idx`` and ``active_pc_count`` in place.
 
     For each sensor ``s`` with ``shear_scale[s] > 0``, gathers the indices of True entries in
-    ``surface_initialized_buf[:, pc_start[s] : pc_start[s] + pc_n[s]]`` into the per-sensor compact slice
+    ``surface_is_anchored_buf[:, pc_start[s] : pc_start[s] + pc_n[s]]`` into the per-sensor compact slice
     ``active_pc_idx[:, pc_start[s] : pc_start[s] + active_count[:, s]]``; the per-(env, sensor) active
     count is written to ``active_pc_count[:, s]``. Sensors with ``shear_scale == 0`` are skipped and
     their count is left at zero so the kernel's outer early-exit handles them with no extra work.
@@ -1786,7 +1493,7 @@ def _build_shear_active_pc_index(
         pc_n = int(pc_ns[i_s])
         if pc_n == 0:
             continue
-        mask = surface_initialized_buf[:, pc_start : pc_start + pc_n]  # (B, pc_n) bool
+        mask = surface_is_anchored_buf[:, pc_start : pc_start + pc_n]  # (B, pc_n) bool
         int_mask = mask.to(idx_dtype)
         write_pos = torch.cumsum(int_mask, dim=1) - int_mask  # exclusive cumsum
         active_pc_count[:, i_s] = int_mask.sum(dim=1)
@@ -1795,7 +1502,6 @@ def _build_shear_active_pc_index(
             active_pc_idx[bs, pc_start + write_pos[bs, js]] = (pc_start + js).to(idx_dtype)
 
 
-@torch.jit.script
 def _elastomer_taxel_grid_fft_dilate(
     grid_fft_meta: list[GridFFTMeta],
     grid_fft_kernels_stacked: torch.Tensor,
@@ -1823,14 +1529,14 @@ def _elastomer_taxel_grid_fft_dilate(
     """
     if len(grid_fft_meta) == 0:
         return
-    n_batches = probe_depth_buf.shape[0]
+    B = probe_depth_buf.shape[0]
     fft_ny, fft_nx = grid_fft_buffer.shape[-2], grid_fft_buffer.shape[-1]
 
     # 1) Fill the active region of the (B, n_grid, fft_ny, fft_nx) depth buffer. The zero-padding region is never
     # written here and stays zero from allocation, so no per-step ``zero_()`` is needed.
     for grid_pos, meta in enumerate(grid_fft_meta):
         depth_slice = probe_depth_buf[:, meta.probe_start : meta.probe_start + meta.g_ny * meta.g_nx]
-        grid_fft_buffer[:, grid_pos, : meta.g_ny, : meta.g_nx].copy_(depth_slice.view(n_batches, meta.g_ny, meta.g_nx))
+        grid_fft_buffer[:, grid_pos, : meta.g_ny, : meta.g_nx].copy_(depth_slice.view(B, meta.g_ny, meta.g_nx))
 
     # 2) Batched real FFTs across (B, n_grid). Inputs are real so ``rfft2`` (half spectrum) is ~2x cheaper than the
     # full complex ``fft2``. Kernels broadcast over B when multiplying.
@@ -1857,9 +1563,9 @@ def _elastomer_taxel_grid_fft_dilate(
         disp_v = disp_v_all[:, grid_pos, :g_ny, :g_nx] * scale_s
         disp_n = disp_n_all[:, grid_pos, :g_ny, :g_nx] * scale_s
         # (B, g_ny, g_nx) reshapes directly to the probe flat index iy*nx+ix -- no transpose.
-        disp_u_flat = disp_u.reshape(n_batches, -1)
-        disp_v_flat = disp_v.reshape(n_batches, -1)
-        disp_n_flat = disp_n.reshape(n_batches, -1)
+        disp_u_flat = disp_u.reshape(B, -1)
+        disp_v_flat = disp_v.reshape(B, -1)
+        disp_n_flat = disp_n.reshape(B, -1)
         grid_size = g_ny * g_nx * 3
         out_block = grid_dilate_out_buffer[:, :grid_size]
         tangent_u = grid_tangent_u[sensor_idx]
@@ -1868,9 +1574,9 @@ def _elastomer_taxel_grid_fft_dilate(
         # Zero inactive filler probes (probe_radius == 0): they are non-sources, but the FFT still smears
         # neighbour dilation into their cells, so mask the per-probe write-back.
         active = (probe_radii[probe_start : probe_start + g_ny * g_nx] > 0.0).to(disp_u_flat.dtype)
-        for k in range(3):
-            out_block[:, k:grid_size:3] = (
-                disp_u_flat * tangent_u[k] + disp_v_flat * tangent_v[k] + disp_n_flat * normal[k]
+        for i in range(3):
+            out_block[:, i:grid_size:3] = (
+                disp_u_flat * tangent_u[i] + disp_v_flat * tangent_v[i] + disp_n_flat * normal[i]
             ) * active
         output[cache_start : cache_start + grid_size].copy_(out_block.T)
 
@@ -1893,11 +1599,6 @@ class ElastomerTaxelSensorMetadata(
     sensor_elastomer_geom_start: torch.Tensor = make_tensor_field((0,), dtype_factory=lambda: gs.tc_int)
     sensor_elastomer_geom_n: torch.Tensor = make_tensor_field((0,), dtype_factory=lambda: gs.tc_int)
 
-    # Per-(B, sensor, geom) bitmask of elastomer (sensor-own) geoms, used by the global-BVH surface-state kernel
-    # to gate triangles back to the sensor's elastomer surface. Separate from ``sensor_candidate_geom_mask`` which
-    # gates by tracked-object geoms for the probe-depth kernel.
-    elastomer_candidate_geom_mask: torch.Tensor = make_tensor_field((0, 0, 0), dtype_factory=lambda: gs.tc_bool)
-
     lambda_d: torch.Tensor = make_tensor_field((0,))
     lambda_s: torch.Tensor = make_tensor_field((0,))
     dilate_scale: torch.Tensor = make_tensor_field((0,))
@@ -1913,21 +1614,15 @@ class ElastomerTaxelSensorMetadata(
     shear_anchor_sd_exit: torch.Tensor = make_tensor_field((0,))
 
     probe_depth_buf: torch.Tensor = make_tensor_field((0, 0))
-    surface_pos_sensor_buf: torch.Tensor = make_tensor_field((0, 0, 3))
-    surface_entry_pos_sensor_buf: torch.Tensor = make_tensor_field((0, 0, 3))
-    surface_depth_buf: torch.Tensor = make_tensor_field((0, 0))
-    surface_initialized_buf: torch.Tensor = make_tensor_field((0, 0), dtype_factory=lambda: gs.tc_bool)
-
-    # Per-(env, pc-row) BVH-candidate flag, zeroed each step and written True by the surface-state
-    # kernel for every visited active point. Post-kernel torch ops use ``!candidate`` to invalidate
-    # stale surface_initialized / surface_entry_pos for points the BVH skipped this step.
-    surface_candidate_buf: torch.Tensor = make_tensor_field((0, 0), dtype_factory=lambda: gs.tc_bool)
+    # The query writing the surface state of the points near the elastomer of their sensor, built once the last sensor
+    # of the class is built if any sensor shears
+    surface_query: SurfacePoints | None = None
 
     # Compact per-(env, sensor) active surface-point index, rebuilt every step right after the
-    # ``surface_initialized_buf &= candidate`` cleanup and consumed by ``_kernel_elastomer_shear_accumulate``.
+    # surface-state kernel and consumed by ``_kernel_elastomer_shear_accumulate``.
     # For sensor ``s`` in env ``i_b``, the first ``shear_active_pc_count[i_b, s]`` entries of
-    # ``shear_active_pc_idx[i_b, sensor_pc_start[s]:]`` hold the global pc-row indices whose
-    # ``surface_initialized_buf`` is True. Sensors with ``shear_scale == 0`` have count = 0.
+    # ``shear_active_pc_idx[i_b, sensor_pc_start[s]:]`` hold the global pc-row indices whose surface state is
+    # initialized. Sensors with ``shear_scale == 0`` have count = 0.
     shear_active_pc_idx: torch.Tensor = make_tensor_field((0, 0), dtype_factory=lambda: gs.tc_int)
     shear_active_pc_count: torch.Tensor = make_tensor_field((0, 0), dtype_factory=lambda: gs.tc_int)
 
@@ -1954,10 +1649,8 @@ class ElastomerTaxelSensor(
     RigidSensorMixin[ElastomerTaxelSensorMetadata],
     SimpleSensor[ElastomerTaxelSensorOptions, RaycastContext, ElastomerTaxelSensorMetadata],
 ):
-    def __init__(
-        self, options: ElastomerTaxelSensorOptions, idx: int, shared_context, shared_metadata, manager: "SensorManager"
-    ):
-        super().__init__(options, idx, shared_context, shared_metadata, manager)
+    def __init__(self, options: ElastomerTaxelSensorOptions):
+        super().__init__(options)
         # FFT-grid eligibility check (flat pos/normals are already populated by the base mixins). 2D layouts with
         # non-degenerate spacing use the FFT dilation path; strictly irregular grids still take that path with
         # averaged metadata and only emit a warning.
@@ -1980,18 +1673,19 @@ class ElastomerTaxelSensor(
                 "tangents); FFT dilation will use averaged spacing and normal as a best-fit approximation."
             )
 
+    @gs.assert_unbuilt
     def build(self):
         super().build()
 
         solver = self._shared_metadata.solver
-        B = self._manager._sim._B
-        if self._link is None:
+        B = self._manager.n_envs_
+        if self.link is None:
             gs.raise_exception("ElastomerTaxel must be attached to a rigid link with collision geometry.")
-        # The class-wide contact_depth_query backend is resolved + activated by ContactDepthQuerySensorMixin.build.
+        # The class-wide contact_depth_query backend is resolved by ContactDepthQuerySensorMixin.build.
 
         elastomer_geom_start_row = self._shared_metadata.elastomer_geom_idx.shape[0]
         elastomer_geom_idx, elastomer_geom_active_envs_mask = _collect_collision_geom_idx(
-            solver, np.asarray((self._link.idx,), dtype=gs.np_int)
+            solver, np.asarray((self.link_idx,), dtype=gs.np_int)
         )
         self._shared_metadata.elastomer_geom_idx = concat_with_tensor(
             self._shared_metadata.elastomer_geom_idx, elastomer_geom_idx, expand=(elastomer_geom_idx.shape[0],)
@@ -2008,7 +1702,11 @@ class ElastomerTaxelSensor(
             expand=(1,),
         )
 
-        track_link_idx = np.asarray(self._options.track_link_idx, dtype=gs.np_int)
+        with gs.indices.scope(self._shared_metadata.solver), gs.indices.scope(self.entity):
+            tracked_links_idx = tuple(
+                dict.fromkeys(link.idx for selector in self._options.track_link_idx for link in selector.resolve())
+            )
+        track_link_idx = np.asarray(tracked_links_idx, dtype=gs.np_int)
         geom_start_row = self._shared_metadata.track_geom_idx.shape[0]
         geom_idx, geom_active_envs_mask = _collect_collision_geom_idx(solver, track_link_idx)
         self._shared_metadata.track_geom_idx = concat_with_tensor(
@@ -2084,20 +1782,6 @@ class ElastomerTaxelSensor(
             (B, self._shared_metadata.total_n_probes), dtype=gs.tc_float, device=gs.device
         )
         total_n_surface = self._shared_metadata.pc_pos_link.shape[0]
-        self._shared_metadata.surface_pos_sensor_buf = torch.zeros(
-            (B, total_n_surface, 3), dtype=gs.tc_float, device=gs.device
-        )
-        self._shared_metadata.surface_entry_pos_sensor_buf = torch.zeros(
-            (B, total_n_surface, 3), dtype=gs.tc_float, device=gs.device
-        )
-        self._shared_metadata.surface_depth_buf = torch.zeros((B, total_n_surface), dtype=gs.tc_float, device=gs.device)
-        self._shared_metadata.surface_initialized_buf = torch.zeros(
-            (B, total_n_surface), dtype=gs.tc_bool, device=gs.device
-        )
-
-        self._shared_metadata.surface_candidate_buf = torch.zeros(
-            (B, total_n_surface), dtype=gs.tc_bool, device=gs.device
-        )
 
         # Compact active-point index for the shear accumulator. Re-allocated on each ElastomerTaxel build so the
         # ``(B, total_n_surface)`` idx buffer and ``(B, n_sensors)`` count buffer absorb the newly registered sensor.
@@ -2108,28 +1792,6 @@ class ElastomerTaxelSensor(
         self._shared_metadata.shear_active_pc_count = torch.zeros(
             (B, n_sensors_built), dtype=gs.tc_int, device=gs.device
         )
-
-        # Build the (B, n_sensors, n_geoms) candidate-geom masks scattered from track_geom_idx (probe-depth) and
-        # elastomer_geom_idx (surface-anchor). Only needed in raycast mode but allocated cheaply (bool, total
-        # scene-geom count) so we tolerate the small idle cost in sdf mode.
-        if self._shared_metadata.contact_depth_query == "raycast":
-            n_geoms = solver.n_geoms
-            self._shared_metadata.sensor_candidate_geom_mask = _build_candidate_geom_mask(
-                B,
-                n_sensors_built,
-                n_geoms,
-                self._shared_metadata.sensor_track_geom_start,
-                self._shared_metadata.sensor_track_geom_n,
-                self._shared_metadata.track_geom_idx,
-            )
-            self._shared_metadata.elastomer_candidate_geom_mask = _build_candidate_geom_mask(
-                B,
-                n_sensors_built,
-                n_geoms,
-                self._shared_metadata.sensor_elastomer_geom_start,
-                self._shared_metadata.sensor_elastomer_geom_n,
-                self._shared_metadata.elastomer_geom_idx,
-            )
 
         self._shared_metadata.use_grid_fft = concat_with_tensor(
             self._shared_metadata.use_grid_fft, self._use_grid_fft, expand=(1,)
@@ -2165,7 +1827,7 @@ class ElastomerTaxelSensor(
                     elastomer_thickness=self._elastomer_thickness,
                 ),
                 this_fft_n=this_fft_n,
-                kernel_builder=_dilate_kernel_builder,
+                conv_kernel_builder=_dilate_kernel_builder,
                 n_buffer_channels=0,
                 batch_size=B,
             )
@@ -2188,6 +1850,65 @@ class ElastomerTaxelSensor(
             self._shared_metadata.grid_tangent_v, grid_tangent_v, expand=(1, 3)
         )
 
+        n_sensors = len(self._manager._sensors_by_type[type(self)])
+        if self._idx < n_sensors - 1:
+            return
+        sensor_pc_n = tensor_to_array(self._shared_metadata.sensor_pc_n)
+        closest_queries = []
+        if self._shared_metadata.contact_depth_query == "raycast":
+            # The probes reach the tracked geoms of their sensor, and the tracked points the elastomer geoms of theirs,
+            # the same in every environment
+            for queries_sensor_idx, sensors_n_geoms, geoms_idx in (
+                (
+                    tensor_to_array(self._shared_metadata.probe_sensor_idx),
+                    self._shared_metadata.sensor_track_geom_n,
+                    self._shared_metadata.track_geom_idx,
+                ),
+                (
+                    np.repeat(np.arange(n_sensors, dtype=gs.np_int), sensor_pc_n),
+                    self._shared_metadata.sensor_elastomer_geom_n,
+                    self._shared_metadata.elastomer_geom_idx,
+                ),
+            ):
+                is_candidate = np.zeros((n_sensors, solver.n_geoms, 1), dtype=bool)
+                sensors_idx = np.repeat(np.arange(n_sensors), tensor_to_array(sensors_n_geoms))
+                is_candidate[sensors_idx, tensor_to_array(geoms_idx)] = True
+                candidate_geoms = CandidateGeoms(
+                    sizes=dict(candidate_sensors=n_sensors, candidate_geoms=solver.n_geoms, envs=1)
+                )
+                candidate_geoms.is_candidate.from_numpy(is_candidate)
+                closest_queries.append(
+                    self._shared_context.collision_target.build_closest_query(queries_sensor_idx, candidate_geoms)
+                )
+            self._shared_metadata.closest_query = closest_queries[0]
+        if self._shared_metadata.any_shear:
+            elastomer_geoms = ElastomerGeoms(
+                sizes=dict(
+                    elastomer_sensors=n_sensors,
+                    elastomer_geoms=len(self._shared_metadata.elastomer_geom_idx),
+                    envs=B,
+                )
+            )
+            for elastomer_field, values in (
+                (elastomer_geoms.sensors_geom_start, self._shared_metadata.sensor_elastomer_geom_start),
+                (elastomer_geoms.sensors_n_geoms, self._shared_metadata.sensor_elastomer_geom_n),
+                (elastomer_geoms.sensors_sd_enter, self._shared_metadata.shear_anchor_sd_enter),
+                (elastomer_geoms.sensors_sd_exit, self._shared_metadata.shear_anchor_sd_exit),
+                (elastomer_geoms.geoms_idx, self._shared_metadata.elastomer_geom_idx),
+                (elastomer_geoms.geoms_is_active, self._shared_metadata.elastomer_geom_active_envs_mask),
+            ):
+                elastomer_field.from_numpy(tensor_to_array(values))
+            is_raycast = self._shared_metadata.contact_depth_query == "raycast"
+            self._shared_metadata.surface_query = SurfacePoints(
+                self._shared_metadata.points,
+                elastomer_geoms,
+                SurfaceState(sizes=dict(pc_points=total_n_surface, envs=B)),
+                solver.dyn_state,
+                solver.dyn_info,
+                sdf_info=None if is_raycast else solver.collider.sdf.sdf_info,
+                closest_query=closest_queries[1] if is_raycast else None,
+            )
+
     def _get_return_format(self) -> tuple[int, ...]:
         return (*self._probe_layout_shape, 3)
 
@@ -2199,9 +1920,18 @@ class ElastomerTaxelSensor(
     def reset(cls, shared_metadata: ElastomerTaxelSensorMetadata, shared_ground_truth_cache: torch.Tensor, envs_idx):
         super().reset(shared_metadata, shared_ground_truth_cache, envs_idx)
         # Only the hysteresis flag needs clearing on env reset. probe_depth_buf is overwritten every
-        # step; surface_pos/entry/depth are only consumed where surface_initialized=True so they're
-        # implicitly invalidated by clearing it; surface_candidate_buf is .zero_()'d at step start.
-        shared_metadata.surface_initialized_buf[envs_idx, :] = False
+        # step; surface_pos/anchor/depth are only consumed where is_anchored=True so they're
+        # implicitly invalidated by clearing it; the surface candidates are cleared at step start.
+        if shared_metadata.surface_query is not None:
+            surface = shared_metadata.surface_query.surface
+            if gs.use_zerocopy:
+                surface_is_anchored = qd_to_torch(surface.is_anchored, transpose=True, copy=False)
+                surface_is_anchored[envs_idx] = False
+                # The next kernel reads the buffer, written on the torch stream
+                if gs.backend == gs.metal:
+                    torch.mps.synchronize()
+            else:
+                _kernel_elastomer_reset_surface(envs_idx, surface)
 
     @classmethod
     def _apply_transform(
@@ -2236,7 +1966,7 @@ class ElastomerTaxelSensor(
         solver = shared_metadata.solver
         # No pre-zeros: probe_depth is fully overwritten by _kernel_elastomer_probe_depth;
         # current_ground_truth_data_T is fully overwritten by FFT-dilate union dilate-accumulate (then
-        # shear-accumulate += on top); surface_depth_buf is only read where surface_initialized=True,
+        # shear-accumulate += on top); the surface depth is only read where the surface state is initialized,
         # which is set in lockstep with that same depth write; measured is .copy_'d at the end.
         measured = measured_data_timeline.at(0, copy=False)
 
@@ -2253,28 +1983,18 @@ class ElastomerTaxelSensor(
                 shared_metadata.probe_depth_buf,
                 solver.dyn_state,
                 solver.dyn_info,
-                solver.collider._collider_info,
+                solver.collider.sdf.sdf_info,
             )
         else:
-            collision_bvh_contexts = shared_context.collision_bvh_contexts
-            entry_a, entry_b = collision_bvh_contexts[0], collision_bvh_contexts[-1]
             _kernel_elastomer_probe_depth_bvh(
                 shared_metadata.probe_sensor_idx,
                 shared_metadata.links_idx,
-                entry_a.env_bvh_idx,
-                entry_b.env_bvh_idx,
                 shared_metadata.probe_positions,
                 shared_metadata.probe_radii,
-                shared_metadata.sensor_candidate_geom_mask,
-                entry_a.bvh.nodes,
-                entry_a.bvh.morton_codes,
-                entry_b.bvh.nodes,
-                entry_b.bvh.morton_codes,
                 shared_metadata.probe_depth_buf,
+                shared_metadata.closest_query,
                 solver.dyn_state,
-                solver.dyn_info,
-                _ELASTOMER_RAYCAST_QUERY_DIST,
-                is_split=entry_b is not entry_a,
+                _ELASTOMER_RAYCAST_QUERY_DIST_MAX,
             )
         _kernel_elastomer_dilate_accumulate(
             shared_metadata.probe_sensor_idx,
@@ -2310,76 +2030,18 @@ class ElastomerTaxelSensor(
             current_ground_truth_data_T,
         )
         if shared_metadata.any_shear:
-            bvh = shared_metadata.pc_bvh
-            shared_metadata.surface_candidate_buf.zero_()
-            if (shared_metadata.contact_depth_query or "sdf") == "sdf":
-                _kernel_elastomer_surface_state_bvh(
-                    shared_metadata.links_idx,
-                    shared_metadata.sensor_elastomer_geom_start,
-                    shared_metadata.elastomer_geom_idx,
-                    bvh.chunk_sensor_idx,
-                    shared_metadata.sensor_elastomer_geom_n,
-                    shared_metadata.elastomer_geom_active_envs_mask,
-                    bvh.kernel_bvh,
-                    shared_metadata.pc_pos_link,
-                    shared_metadata.pc_active_envs_mask,
-                    shared_metadata.shear_anchor_sd_enter,
-                    shared_metadata.shear_anchor_sd_exit,
-                    shared_metadata.surface_pos_sensor_buf,
-                    shared_metadata.surface_entry_pos_sensor_buf,
-                    shared_metadata.surface_depth_buf,
-                    shared_metadata.surface_initialized_buf,
-                    shared_metadata.surface_candidate_buf,
-                    solver.dyn_state,
-                    solver.dyn_info,
-                    solver.collider._collider_info,
-                    _ELASTOMER_QUERY_AABB_MARGIN,
-                    BVH_STACK_SIZE,
-                )
-            else:
-                collision_bvh_contexts = shared_context.collision_bvh_contexts
-                entry_a, entry_b = collision_bvh_contexts[0], collision_bvh_contexts[-1]
-                _kernel_elastomer_surface_state_via_global_bvh(
-                    shared_metadata.links_idx,
-                    entry_a.env_bvh_idx,
-                    entry_b.env_bvh_idx,
-                    shared_metadata.sensor_elastomer_geom_start,
-                    shared_metadata.elastomer_geom_idx,
-                    bvh.chunk_sensor_idx,
-                    shared_metadata.sensor_elastomer_geom_n,
-                    shared_metadata.elastomer_geom_active_envs_mask,
-                    shared_metadata.elastomer_candidate_geom_mask,
-                    bvh.kernel_bvh,
-                    shared_metadata.pc_pos_link,
-                    shared_metadata.pc_active_envs_mask,
-                    shared_metadata.shear_anchor_sd_enter,
-                    shared_metadata.shear_anchor_sd_exit,
-                    entry_a.bvh.nodes,
-                    entry_a.bvh.morton_codes,
-                    entry_b.bvh.nodes,
-                    entry_b.bvh.morton_codes,
-                    shared_metadata.surface_pos_sensor_buf,
-                    shared_metadata.surface_entry_pos_sensor_buf,
-                    shared_metadata.surface_depth_buf,
-                    shared_metadata.surface_initialized_buf,
-                    shared_metadata.surface_candidate_buf,
-                    solver.dyn_state,
-                    solver.dyn_info,
-                    _ELASTOMER_QUERY_AABB_MARGIN,
-                    _ELASTOMER_RAYCAST_QUERY_DIST,
-                    is_split=entry_b is not entry_a,
-                )
-            # Invalidate stale surface state for points the BVH did not visit. surface_initialized
-            # and entry-pos survive across steps; depth/pos are gated by initialized downstream so
-            # they don't need clearing. The shear accumulator below reads from a compact index
-            # rebuilt from surface_initialized -- without this step, stale True from a prior step
-            # would inject phantom contributions.
-            cand = shared_metadata.surface_candidate_buf
-            shared_metadata.surface_initialized_buf &= cand
-            # Implicit bool->float broadcast zeros entries where cand=False, no `~` allocation.
-            shared_metadata.surface_entry_pos_sensor_buf.mul_(cand.unsqueeze(-1))
+            surface = shared_metadata.surface_query.surface
+            _kernel_elastomer_surface_state(
+                shared_metadata.links_idx,
+                shared_metadata.pc_bvh.trees_sensor_idx,
+                shared_metadata.pc_bvh.sensor_trees,
+                shared_metadata.surface_query,
+                solver.dyn_state,
+                _ELASTOMER_QUERY_AABB_MARGIN,
+                _ELASTOMER_RAYCAST_QUERY_DIST_MAX,
+            )
             _build_shear_active_pc_index(
-                shared_metadata.surface_initialized_buf,
+                qd_to_torch(surface.is_anchored, transpose=True),
                 shared_metadata.sensor_pc_start,
                 shared_metadata.sensor_pc_n,
                 shared_metadata.shear_scale,
@@ -2397,11 +2059,9 @@ class ElastomerTaxelSensor(
                 shared_metadata.probe_radii,
                 shared_metadata.lambda_s,
                 shared_metadata.shear_scale,
-                shared_metadata.surface_pos_sensor_buf,
-                shared_metadata.surface_entry_pos_sensor_buf,
-                shared_metadata.surface_depth_buf,
                 shared_metadata.shear_active_pc_count,
                 current_ground_truth_data_T,
+                surface,
                 gs.EPS,
             )
 
@@ -2409,11 +2069,10 @@ class ElastomerTaxelSensor(
             ground_truth_data_timeline.at(0, copy=False).copy_(current_ground_truth_data_T.T)
         measured.copy_(current_ground_truth_data_T.T)
 
-    def _draw_debug(self, context: "RasterizerContext"):
-        def mask(envs_idx):
-            disp = self.read_ground_truth(envs_idx)
-            if self._options.history_length > 0:
-                disp = disp.select(1 if self._manager._sim.n_envs > 0 else 0, -1)
-            return torch.linalg.norm(disp, dim=-1) >= gs.EPS
-
-        self._draw_debug_probes(context, self._tactile_color_groups_fn(mask))
+    def _update_markers(self, markers: tuple[Shape, ...], envs_idx: torch.Tensor | None) -> tuple[Shape, ...]:
+        disp = self.read_ground_truth(envs_idx)
+        # The depths follow the configuration
+        invalidated_by = {self._shared_metadata.solver: (StateChange.GEOMETRY,), self: (StateChange.MODEL,)}
+        return self._update_probes_markers(
+            markers, envs_idx, is_contact=torch.linalg.norm(disp, dim=-1) >= gs.EPS, invalidated_by=invalidated_by
+        )

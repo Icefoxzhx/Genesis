@@ -1,6 +1,7 @@
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
+
 from pydantic import Field, StrictBool
 
 import genesis as gs
@@ -21,16 +22,17 @@ from genesis.typing import (
 
 from .options import (
     ContactFilterOptionsMixin,
+    LinksIdxType,
     ProbeSensorOptionsMixin,
     ProbesWithNormalSensorOptionsMixin,
     RigidSensorOptionsMixin,
     SensorOptions,
-    SensorT,
     SimpleSensorOptions,
     _check_len_match,
 )
 
 if TYPE_CHECKING:
+    from genesis.engine.sensors.base_sensor import Sensor
     from genesis.engine.sensors.kinematic_tactile import (
         ContactDepthProbeSensor,
         ContactProbeSensor,
@@ -51,7 +53,7 @@ def _validate_filler_probe_radius(probe_radius, sensor_name: str) -> None:
         gs.raise_exception(f"{sensor_name} requires at least one positive probe_radius. Got {probe_radius}.")
 
 
-class ViscoelasticHysteresisOptionsMixin(SensorOptions[SensorT]):
+class ViscoelasticHysteresisOptionsMixin[SensorT: "Sensor"](SensorOptions[SensorT]):
     """
     Single-Maxwell viscoelastic hysteresis applied on the measured branch only.
 
@@ -102,7 +104,7 @@ def _validate_crosstalk_kernel(kernel) -> None:
         gs.raise_exception("crosstalk_kernel entries must be finite.")
 
 
-class SpatialCrosstalkOptionsMixin(SensorOptions[SensorT]):
+class SpatialCrosstalkOptionsMixin[SensorT: "Sensor"](SensorOptions[SensorT]):
     """
     Grid spatial crosstalk applied on the measured branch: each taxel's force/torque bleeds onto its grid neighbors,
     modeling mechanical coupling through the sensor's compliant layer.
@@ -154,7 +156,7 @@ class SpatialCrosstalkOptionsMixin(SensorOptions[SensorT]):
             _validate_crosstalk_kernel(self.crosstalk_kernel)
 
 
-class TactileProbeSensorOptionsMixin(ProbeSensorOptionsMixin[SensorT]):
+class TactileProbeSensorOptionsMixin[SensorT: "Sensor"](ProbeSensorOptionsMixin[SensorT]):
     """
     Tactile probe sensors estimate contact from geometric depth queries (SDF or raycast) around each probe position
     rather than reading the physics solver's contact impulses, so they sense at arbitrary probe locations without
@@ -179,8 +181,8 @@ class TactileProbeSensorOptionsMixin(ProbeSensorOptionsMixin[SensorT]):
     dead_taxel_value_range : (float, float), optional
         Uniform range for the dead value sampled per probe on reset. Default ``(0.0, 0.0)``.
     contact_depth_query : {"sdf", "raycast"} or None, optional
-        Per-probe contact-depth backend. ``"sdf"`` queries the per-geom analytic SDF grid (fast, exact for primitives,
-        requires SDF activation). ``"raycast"`` walks the rigid solver's per-frame collision-mesh BVH and takes the
+        Per-probe contact-depth backend. ``"sdf"`` queries the per-geom analytic SDF grid (fast, exact for primitives).
+        ``"raycast"`` walks the rigid solver's per-frame collision-mesh BVH and takes the
         signed distance to the nearest candidate triangle (sign from the triangle's face normal, negative inside),
         so ``pen = R - signed_distance`` matches the SDF backend while handling arbitrary meshes uniformly (shares
         the BVH with ``RaycasterSensor``). ``None`` (default) defers the choice: all sensors of the same class must
@@ -211,14 +213,15 @@ class TactileProbeSensorOptionsMixin(ProbeSensorOptionsMixin[SensorT]):
             gs.raise_exception(f"dead_taxel_value_range must satisfy low <= high. Got ({low}, {high}).")
 
 
-class PointCloudTactileSensorMixin(TactileProbeSensorOptionsMixin[SensorT]):
+class PointCloudTactileSensorMixin[SensorT: "Sensor"](TactileProbeSensorOptionsMixin[SensorT]):
     """
     Options mixin for tactile sensors that sample a point cloud from tracked link meshes.
 
     Parameters
     ----------
-    track_link_idx : array-like[int]
-        Global link indices whose mesh geometry is used to sample a point cloud from.
+    track_link_idx : gs.indices.Entity | gs.indices.Link | sequence of them
+        The links whose mesh geometry is used to sample a point cloud from, an entity selector standing for all the
+        links of its entities.
     n_sample_points: int | array-like[int]
         Total FPS samples split across ``track_link_idx``, or one count per tracked link. Per-variant
         counts are not supported: when a tracked link belongs to a heterogeneous entity, the per-link
@@ -232,7 +235,7 @@ class PointCloudTactileSensorMixin(TactileProbeSensorOptionsMixin[SensorT]):
         The radius of the debug tracked object point cloud spheres.
     """
 
-    track_link_idx: IArrayType = Field(default_factory=tuple)
+    track_link_idx: LinksIdxType = ()
     n_sample_points: IArrayType | NonNegativeInt = 500
     use_visual_mesh: StrictBool = True
 
@@ -240,7 +243,7 @@ class PointCloudTactileSensorMixin(TactileProbeSensorOptionsMixin[SensorT]):
     debug_point_cloud_radius: PositiveFloat = 0.002
 
 
-class ContactHysteresisOptionsMixin(SensorOptions[SensorT]):
+class ContactHysteresisOptionsMixin[SensorT: "Sensor"](SensorOptions[SensorT]):
     """
     Schmitt-trigger contact gate shared by the stateful tactile sensors, in penetration-depth units.
 
@@ -433,8 +436,9 @@ class ElastomerTaxel(
     probe_radius : float | array-like[float]
         Probe sensing radius in meters. A scalar is shared by every probe; an array must match the probe count.
         Array entries of 0 mark inactive filler probes (see the grid note above); at least one must be positive.
-    track_link_idx : array-like[int]
-        Global rigid link indices whose collision geometry is queried by SDF and whose mesh is sampled for shear.
+    track_link_idx : gs.indices.Entity | gs.indices.Link | sequence of them
+        The links whose collision geometry is queried by SDF and whose mesh is sampled for shear, an entity selector
+        standing for all the links of its entities.
     n_sample_points: int | array-like[int]
         Total surface samples split across ``track_link_idx``, or one count per tracked link.
     compressibility : float

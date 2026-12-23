@@ -1,5 +1,14 @@
 import enum
 
+URDF_FORMAT = ".urdf"
+XACRO_FORMAT = ".xacro"
+MJCF_FORMAT = ".xml"
+# Root tags identifying the format of inline XML content passed as 'FileMorph.file'.
+XML_ROOT_TAG_TO_FORMAT = {"mujoco": MJCF_FORMAT, "robot": URDF_FORMAT}
+GLTF_FORMATS = (".glb", ".gltf")
+MESH_FORMATS = (".obj", ".stl", ".dae", *GLTF_FORMATS)
+USD_FORMATS = (".usd", ".usda", ".usdc", ".usdz")
+
 # dynamic loading
 ACTIVE = 1
 INACTIVE = 0
@@ -11,6 +20,19 @@ class IntEnum(enum.IntEnum):
 
     def __format__(self, format_spec):
         return f"<{self.name}: {self.value}>"
+
+
+class StrEnum(enum.StrEnum):
+    """Enumeration of a user-facing option, whose lowercase string value matches its member name."""
+
+    @classmethod
+    def _missing_(cls, value):
+        if isinstance(value, str):
+            return cls._value2member_map_.get(value.lower())
+        return None
+
+    def __repr__(self):
+        return f"<gs.{self.__class__.__name__}.{self.name}>"
 
 
 # geom type in rigid solver
@@ -26,6 +48,25 @@ class GEOM_TYPE(IntEnum):
     TERRAIN = 7
 
 
+class STRUCTURE(IntEnum):
+    """How the shape and the connectivity of the entities of a material change (see 'Material.structure').
+
+    It decides how an entity is drawn outside of its debug representation, and whether its visual geoms admit
+    DynamicVertices.
+    """
+
+    # The shape never changes: the visual meshes are posed by the links, and admit DynamicVertices.
+    RIGID = 0
+    # The shape changes and the connectivity never does: a visual mesh moved with the simulated vertices or skinned on
+    # the particles.
+    DEFORMABLE = 1
+    # The connectivity holds until the body tears: a visual mesh skinned on the particles until its edges stretch past
+    # a bound, then the surface reconstructed from the particles in that environment.
+    TEARABLE = 2
+    # No connectivity: the surface reconstructed from the active particles at each refresh
+    AMORPHOUS = 3
+
+
 # joint type in rigid solver, ranked by number of dofs
 class JOINT_TYPE(IntEnum):
     FIXED = 0
@@ -39,6 +80,7 @@ class EQUALITY_TYPE(IntEnum):
     CONNECT = 0
     WELD = 1
     JOINT = 2
+    SCREW = 3
 
 
 class CTRL_MODE(IntEnum):
@@ -49,20 +91,20 @@ class CTRL_MODE(IntEnum):
 
 ######### User accessible constants do not capitalize #########
 # rigid solver intergrator
-class integrator(IntEnum):
-    Euler = 0
-    implicitfast = 1
-    approximate_implicitfast = 2
+class integrator(StrEnum):
+    Euler = enum.auto()
+    implicitfast = enum.auto()
+    approximate_implicitfast = enum.auto()
 
 
 # rigid solver constraint solver
-class constraint_solver(IntEnum):
-    CG = 0
-    Newton = 1
+class constraint_solver(StrEnum):
+    CG = enum.auto()
+    Newton = enum.auto()
 
 
 # rigid solver contact friction cone
-class friction_cone(IntEnum):
+class friction_cone(StrEnum):
     """
     Contact friction cone model, trading numerical robustness for physical accuracy.
 
@@ -75,12 +117,12 @@ class friction_cone(IntEnum):
     put at rest instead of slowly creeping.
     """
 
-    pyramidal = 0
-    elliptic = 1
+    pyramidal = enum.auto()
+    elliptic = enum.auto()
 
 
 # rigid solver contact resolution
-class contact_resolution(IntEnum):
+class contact_resolution(StrEnum):
     """
     How a contact's normal force and friction force are resolved against each other.
 
@@ -104,46 +146,83 @@ class contact_resolution(IntEnum):
     Appendix C, whose Signorini condition is what forbids the normal force from absorbing tangential demand.
     """
 
-    convex = 0
-    signorini = 1
+    convex = enum.auto()
+    signorini = enum.auto()
 
 
 # rigid solver broadphase traversal strategy
-class broadphase_traversal(IntEnum):
+class broadphase_traversal(StrEnum):
     """
     Strategy for broad-phase collision detection in the rigid solver.
 
     Broad-phase quickly eliminates geometry pairs that cannot collide before the more expensive narrow-phase runs.
 
     At init time, geometry pairs that can never collide are filtered out (same-link, fixed-vs-fixed, contype/conaffinity
-    mismatch, etc.), producing a list of *valid pairs*.  The number of valid pairs can be up to O(n_geoms^2) but is
-    typically much smaller after filtering.  The two strategies differ in how they search these valid pairs each step:
+    mismatch, etc.), producing a list of *valid pairs*. The geometries of a link keep their pose in the link, so the
+    links are swept first, each with the box bounding all its geometries, and the geometry pairs are only tested under
+    the link pairs whose boxes overlap. The two strategies differ in how they sweep the links each step:
 
     Attributes
     ----------
-    SAP : int
-        Sweep-and-prune.  Sorts geometry AABBs along one axis (O(n_geoms log n_geoms)) then only checks pairs that
-        overlap on that axis.  The sort and sweep are single-threaded, which utilizes GPU cores poorly. However the
-        cost per step is only O(n_geoms log n_geoms + k) where k is the number of axis-overlapping pairs — typically
-        much less than the full set of valid pairs.
-    ALL_VS_ALL : int
-        Checks every valid pair every step (AABB overlap test), dispatching them in parallel across GPU threads.  Cost
-        per step is O(n_valid_pairs) which is efficient on GPU when the pair count is moderate, but becomes expensive
-        in scenes with many geometries since the valid pair count grows quadratically. Does not support hibernation or
-        heterogeneous entities at this time.
+    SAP : str
+        Sweep-and-prune. Sorts the link boxes along one axis then only checks the link pairs that overlap on that axis.
+        The sort and sweep are single-threaded per environment, which uses GPU cores poorly when there are few
+        environments. The boxes stay nearly sorted from one step to the next, so the sort usually runs in near-linear
+        time, up to O(n_links^2) after a large reordering, and the sweep checks the k link pairs overlapping along
+        the axis.
+    ALL_VS_ALL : str
+        Checks every valid link pair every step, in parallel across GPU threads. The cost per step grows with the number
+        of valid link pairs, which grows quadratically with the number of independent bodies in the scene. With
+        heterogeneous entities, every environment also checks the link pairs of the variants it does not carry.
 
     Notes
     -----
     ``RigidOptions.broadphase_traversal`` defaults to ``None``, which lets the solver choose automatically:
 
-    - **CPU backend** → ``SAP`` (sequential sweep is efficient on CPU).
-    - **GPU backend** → ``ALL_VS_ALL`` (parallel pair checking is faster).
-    - **GPU with hibernation or heterogeneous entities** → ``SAP``
-      (``ALL_VS_ALL`` is not compatible with these features).
+    - **CPU backend** -> ``SAP`` (sequential sweep is efficient on CPU).
+    - **GPU backend** -> ``ALL_VS_ALL`` (parallel pair checking is faster).
+    - **GPU with heterogeneous entities** -> ``SAP`` (the links of the variants an environment does not carry have
+      empty boxes, which yield no candidate pair).
     """
 
-    SAP = 0
-    ALL_VS_ALL = 1
+    SAP = enum.auto()
+    ALL_VS_ALL = enum.auto()
+
+
+class link_ref_frame(IntEnum):
+    """
+    Reference frame at which a per-link quantity is expressed.
+
+    Each member fixes an origin, about which spatial quantities are translated, together with an orientation, by which
+    quantities given in local coordinates are rotated. 'root_COM' is the center of mass of the whole kinematic tree the
+    link belongs to, with world-aligned axes; the solver stores link velocities and generalized forces there natively,
+    so it is the only frame reached without a moment arm. 'link_COM' is the center of mass of the link, with the axes of
+    its inertial frame. 'link_origin' is the origin of the link, with the axes of the link frame.
+    """
+
+    root_COM = 0
+    link_COM = 1
+    link_origin = 2
+
+
+class METAL_TYPE(StrEnum):
+    """Metal alloy preset selecting the index of refraction and base reflectance of a Metal surface."""
+
+    ALUMINIUM = enum.auto()
+    GOLD = enum.auto()
+    COPPER = enum.auto()
+    BRASS = enum.auto()
+    IRON = enum.auto()
+    TITANIUM = enum.auto()
+    VANADIUM = enum.auto()
+    LITHIUM = enum.auto()
+
+
+class OPACITY_MODE(StrEnum):
+    """Static opacity mode forcing a DiffuseSurface onto the opaque or transparent render path for its lifetime."""
+
+    OPAQUE = enum.auto()
+    TRANSPARENT = enum.auto()
 
 
 # backend
@@ -167,6 +246,13 @@ class IMAGE_TYPE(IntEnum):
 
     def __format__(self, format_spec):
         return self.name
+
+
+class TEXTURE_MAP_TYPE(IntEnum):
+    """The surface map a dynamic texture binds to."""
+
+    DIFFUSE = 0
+    EMISSIVE = 1
 
 
 # parallelize

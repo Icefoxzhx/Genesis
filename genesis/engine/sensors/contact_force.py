@@ -1,37 +1,40 @@
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Type
+from typing import TYPE_CHECKING, ClassVar
 
-import numpy as np
-import quadrants as qd
 import torch
 
+import quadrants as qd
+
 import genesis as gs
+from genesis.engine.entities.rigid_entity import RigidEntity
+from genesis.engine.render_context import Arrows, Points, Shape
+from genesis.engine.state_change import StateChange
 from genesis.options.sensors import Contact as ContactSensorOptions
 from genesis.options.sensors import ContactForce as ContactForceSensorOptions
 from genesis.utils.geom import inv_transform_by_quat, qd_inv_transform_by_quat, transform_by_quat
-from genesis.utils.misc import concat_with_tensor, make_tensor_field, qd_to_torch, tensor_to_array
-from genesis.utils.ring_buffer import TensorRingBuffer
+from genesis.utils.misc import concat_with_tensor, make_tensor_field
 
-from .base_sensor import RigidSensorMetadataMixin, RigidSensorMixin, Sensor, SimpleSensor, SimpleSensorMetadata
+from .base_sensor import (
+    LinkAttachedSensorMixin,
+    RigidSensorMetadataMixin,
+    RigidSensorMixin,
+    SimpleSensor,
+    SimpleSensorMetadata,
+)
 
 if TYPE_CHECKING:
-    from genesis.engine.entities.rigid_entity.rigid_link import RigidLink
     from genesis.engine.solvers import RigidSolver
-    from genesis.ext.pyrender.mesh import Mesh
-    from genesis.vis.rasterizer_context import RasterizerContext
-
-    from .sensor_manager import SensorManager
 
 
 @qd.func
-def _func_link_is_filtered(i_s: int, link: int, filter_links_idx: qd.types.ndarray()):
-    """Whether ``link`` is in sensor ``i_s``'s filter row.
+def _func_is_link_filtered(i_s: int, i_l: int, filter_links_idx: qd.types.ndarray()):
+    """Whether link ``i_l`` is in the filter row of sensor ``i_s``.
 
     The -1 padding never matches a real (non-negative) link, so every column can be scanned unconditionally.
     """
     is_filtered = False
-    for i_f in range(filter_links_idx.shape[-1]):
-        if filter_links_idx[i_s, i_f] == link:
+    for j_l_ in range(filter_links_idx.shape[-1]):
+        if filter_links_idx[i_s, j_l_] == i_l:
             is_filtered = True
             break
     return is_filtered
@@ -58,46 +61,42 @@ def _drop_filtered_counterpart_contacts(
     is_b[:, filtered_sensors, :] &= ~(link_a[:, None, :, None] == filter_rows).any(dim=-1)
 
 
-@qd.kernel
+@qd.kernel(fastcache=True)
 def _kernel_get_contacts_forces(
     sensors_link_idx: qd.types.ndarray(),
     filter_links_idx: qd.types.ndarray(),
     contact_forces: qd.types.ndarray(),
-    link_a: qd.types.ndarray(),
-    link_b: qd.types.ndarray(),
+    contacts_link_a_idx: qd.types.ndarray(),
+    contacts_link_b_idx: qd.types.ndarray(),
     links_quat: qd.types.ndarray(),
     output: qd.types.ndarray(),
 ):
-    for i_c, i_s, i_b in qd.ndrange(link_a.shape[-1], sensors_link_idx.shape[-1], output.shape[-1]):
-        contact_data_link_a = link_a[i_b, i_c]
-        contact_data_link_b = link_b[i_b, i_c]
-        if contact_data_link_a == sensors_link_idx[i_s] or contact_data_link_b == sensors_link_idx[i_s]:
-            j_s = i_s * 3  # per-sensor output dimension is 3
+    for i_c, i_s, i_b in qd.ndrange(contacts_link_a_idx.shape[-1], sensors_link_idx.shape[-1], output.shape[-1]):
+        i_la = contacts_link_a_idx[i_b, i_c]
+        i_lb = contacts_link_b_idx[i_b, i_c]
+        if i_la == sensors_link_idx[i_s] or i_lb == sensors_link_idx[i_s]:
+            i_cache_start = i_s * 3
 
             quat_a = qd.Vector.zero(gs.qd_float, 4)
             quat_b = qd.Vector.zero(gs.qd_float, 4)
-            for j in qd.static(range(4)):
-                quat_a[j] = links_quat[i_b, contact_data_link_a, j]
-                quat_b[j] = links_quat[i_b, contact_data_link_b, j]
+            for i in qd.static(range(4)):
+                quat_a[i] = links_quat[i_b, i_la, i]
+                quat_b[i] = links_quat[i_b, i_lb, i]
 
             force_vec = qd.Vector.zero(gs.qd_float, 3)
-            for j in qd.static(range(3)):
-                force_vec[j] = contact_forces[i_b, i_c, j]
+            for i in qd.static(range(3)):
+                force_vec[i] = contact_forces[i_b, i_c, i]
 
             force_a = qd_inv_transform_by_quat(-force_vec, quat_a)
             force_b = qd_inv_transform_by_quat(force_vec, quat_b)
 
             # Accumulate the force on whichever side is the sensor link, dropping it when the counterpart is filtered.
-            if contact_data_link_a == sensors_link_idx[i_s] and not _func_link_is_filtered(
-                i_s, contact_data_link_b, filter_links_idx
-            ):
-                for j in qd.static(range(3)):
-                    output[j_s + j, i_b] += force_a[j]
-            if contact_data_link_b == sensors_link_idx[i_s] and not _func_link_is_filtered(
-                i_s, contact_data_link_a, filter_links_idx
-            ):
-                for j in qd.static(range(3)):
-                    output[j_s + j, i_b] += force_b[j]
+            if i_la == sensors_link_idx[i_s] and not _func_is_link_filtered(i_s, i_lb, filter_links_idx):
+                for i in qd.static(range(3)):
+                    qd.atomic_add(output[i_cache_start + i, i_b], force_a[i])
+            if i_lb == sensors_link_idx[i_s] and not _func_is_link_filtered(i_s, i_la, filter_links_idx):
+                for i in qd.static(range(3)):
+                    qd.atomic_add(output[i_cache_start + i, i_b], force_b[i])
 
 
 @dataclass
@@ -144,34 +143,29 @@ class ContactSensorMetadata(ContactFilterMetadataMixin, SimpleSensorMetadata):
     thresholds: torch.Tensor = make_tensor_field((0,))
 
 
-class ContactSensor(SimpleSensor[ContactSensorOptions, None, ContactSensorMetadata]):
+class ContactSensor(LinkAttachedSensorMixin, SimpleSensor[ContactSensorOptions, None, ContactSensorMetadata]):
     """
     Sensor that returns bool based on whether associated RigidLink is in contact.
     """
 
-    def __init__(
-        self, options: ContactSensorOptions, idx: int, shared_context, shared_metadata, manager: "SensorManager"
-    ):
-        super().__init__(options, idx, shared_context, shared_metadata, manager)
+    _anchor_entity_cls = frozenset({RigidEntity})
 
-        self._link: "RigidLink | None" = None
-        self.debug_object: "Mesh | None" = None
-
+    @gs.assert_unbuilt
     def build(self):
         super().build()
 
         if self._shared_metadata.solver is None:
-            self._shared_metadata.solver = self._manager._sim.rigid_solver
-
-        entity = self._shared_metadata.solver.entities[self._options.entity_idx]
-        link_idx = self._options.link_idx_local + entity.link_start
-        self._link = entity.links[self._options.link_idx_local]
+            self._shared_metadata.solver = self._manager.sim.rigid_solver
 
         self._shared_metadata.expanded_links_idx = concat_with_tensor(
-            self._shared_metadata.expanded_links_idx, link_idx, expand=(1,), dim=0
+            self._shared_metadata.expanded_links_idx, self.link_idx, expand=(1,), dim=0
         )
 
-        self._shared_metadata.append_filter(self._options.filter_link_idx)
+        with gs.indices.scope(self._shared_metadata.solver), gs.indices.scope(self.entity):
+            filtered_links_idx = tuple(
+                dict.fromkeys(link.idx for selector in self._options.filter_link_idx for link in selector.resolve())
+            )
+        self._shared_metadata.append_filter(filtered_links_idx)
 
         self._shared_metadata.thresholds = concat_with_tensor(
             self._shared_metadata.thresholds, float(self._options.threshold), expand=(1,)
@@ -192,7 +186,7 @@ class ContactSensor(SimpleSensor[ContactSensorOptions, None, ContactSensorMetada
     @classmethod
     def _update_raw_data(cls, shared_context: None, shared_metadata: ContactSensorMetadata, raw_data_T: torch.Tensor):
         assert shared_metadata.solver is not None
-        all_contacts = shared_metadata.solver.collider.get_contacts(as_tensor=True, to_torch=True)
+        all_contacts = shared_metadata.solver.collider.get_contacts(as_tensor=True, to_torch=True, copy=None)
         link_a, link_b = all_contacts["link_a"], all_contacts["link_b"]
         if link_a.shape[-1] == 0:
             raw_data_T.zero_()
@@ -213,25 +207,29 @@ class ContactSensor(SimpleSensor[ContactSensorOptions, None, ContactSensorMetada
     ) -> torch.Tensor:
         return tensor > shared_metadata.thresholds
 
-    def _draw_debug(self, context: "RasterizerContext"):
-        """
-        Draw debug sphere when the sensor detects contact.
-
-        Only draws for first rendered environment.
-        """
-        env_idx = context.rendered_envs_idx[0] if self._manager._sim.n_envs > 0 else None
-
-        pos = self._link.get_pos(env_idx, relative=False).reshape((3,))
-        is_contact = self.read(env_idx)
-
-        if self.debug_object is not None:
-            context.clear_debug_object(self.debug_object)
-            self.debug_object = None
-
-        if is_contact:
-            self.debug_object = context.draw_debug_sphere(
-                pos=pos, radius=self._options.debug_sphere_radius, color=self._options.debug_color
+    def _update_markers(self, markers: tuple[Shape, ...], envs_idx: torch.Tensor | None) -> tuple[Points]:
+        # The sphere at the link of the sensor is drawn while it detects a contact
+        if not markers:
+            pos = torch.zeros((self._manager.n_envs_, 1, 3), dtype=gs.tc_float, device=gs.device)
+            is_active = torch.zeros(pos.shape[:-1], dtype=gs.tc_bool, device=gs.device)
+            # The contacts follow the configuration and the model of the solver (see 'ContactData')
+            invalidated_by = {
+                self._shared_metadata.solver: (StateChange.GEOMETRY, StateChange.MODEL),
+                self: (StateChange.MODEL,),
+            }
+            markers = (
+                Points(
+                    pos,
+                    self._options.debug_sphere_radius,
+                    self._options.debug_color,
+                    is_active=is_active,
+                    invalidated_by=invalidated_by,
+                ),
             )
+        pos, is_active = markers[0].pos, markers[0].is_active
+        pos[envs_idx] = self.link.get_pos(envs_idx, relative=False)[..., None, :]
+        is_active[envs_idx] = self.read(envs_idx)
+        return markers
 
 
 # ==========================================================================================================
@@ -255,18 +253,14 @@ class ContactForceSensor(
     Sensor that returns the total contact force being applied to the associated RigidLink in its local frame.
     """
 
-    def __init__(
-        self, options: ContactForceSensorOptions, idx: int, shared_context, shared_metadata, manager: "SensorManager"
-    ):
-        super().__init__(options, idx, shared_context, shared_metadata, manager)
+    _anchor_entity_cls = frozenset({RigidEntity})
 
-        self.debug_object: "Mesh" | None = None
-
+    @gs.assert_unbuilt
     def build(self):
         super().build()
 
         if self._shared_metadata.solver is None:
-            self._shared_metadata.solver = self._manager._sim.rigid_solver
+            self._shared_metadata.solver = self._manager.sim.rigid_solver
 
         self._shared_metadata.min_force = concat_with_tensor(
             self._shared_metadata.min_force, self._options.min_force, expand=(1, 3)
@@ -275,7 +269,11 @@ class ContactForceSensor(
             self._shared_metadata.max_force, self._options.max_force, expand=(1, 3)
         )
 
-        self._shared_metadata.append_filter(self._options.filter_link_idx)
+        with gs.indices.scope(self._shared_metadata.solver), gs.indices.scope(self.entity):
+            filtered_links_idx = tuple(
+                dict.fromkeys(link.idx for selector in self._options.filter_link_idx for link in selector.resolve())
+            )
+        self._shared_metadata.append_filter(filtered_links_idx)
 
     def _get_return_format(self) -> tuple[int, ...]:
         return (3,)
@@ -297,7 +295,7 @@ class ContactForceSensor(
         assert shared_metadata.solver is not None
 
         # Note that forcing GPU sync to operate on `slice(0, max(n_contacts))` is usually faster overall.
-        all_contacts = shared_metadata.solver.collider.get_contacts(as_tensor=True, to_torch=True)
+        all_contacts = shared_metadata.solver.collider.get_contacts(as_tensor=True, to_torch=True, copy=None)
         force, link_a, link_b = all_contacts["force"], all_contacts["link_a"], all_contacts["link_b"]
         if shared_metadata.solver.n_envs == 0:
             force, link_a, link_b = force[None], link_a[None], link_b[None]
@@ -346,22 +344,29 @@ class ContactForceSensor(
         out = out.masked_fill(out.abs() < shared_metadata.min_force, 0.0)
         return out.reshape(tensor.shape)
 
-    def _draw_debug(self, context: "RasterizerContext"):
-        """
-        Draw debug arrow representing the contact force.
-
-        Only draws for first rendered environment.
-        """
-        env_idx = context.rendered_envs_idx[0] if self._manager._sim.n_envs > 0 else None
-
-        pos = self._link.get_pos(env_idx, relative=False).reshape((3,))
-        quat = self._link.get_quat(env_idx, relative=False).reshape((4,))
-
-        force = self.read(env_idx).reshape((3,))
-        vec = tensor_to_array(transform_by_quat(force * self._options.debug_scale, quat))
-
-        if self.debug_object is not None:
-            context.clear_debug_object(self.debug_object)
-            self.debug_object = None
-
-        self.debug_object = context.draw_debug_arrow(pos=pos, vec=vec, color=self._options.debug_color)
+    def _update_markers(self, markers: tuple[Shape, ...], envs_idx: torch.Tensor | None) -> tuple[Arrows]:
+        if not markers:
+            pos = torch.zeros((self._manager.n_envs_, 1, 3), dtype=gs.tc_float, device=gs.device)
+            # The contact forces follow the configuration, the velocities and the model
+            invalidated_by = {
+                self._shared_metadata.solver: (StateChange.GEOMETRY, StateChange.DYNAMICS, StateChange.MODEL),
+                self: (StateChange.MODEL,),
+            }
+            markers = (
+                Arrows(
+                    pos,
+                    torch.zeros_like(pos),
+                    radius=0.006,
+                    color=self._options.debug_color,
+                    is_active=torch.ones(pos.shape[:-1], dtype=gs.tc_bool, device=gs.device),
+                    invalidated_by=invalidated_by,
+                ),
+            )
+        # The force is measured in the frame of the link
+        link_quat = self.link.get_quat(envs_idx, relative=False)
+        pos, vec = markers[0].pos, markers[0].vec
+        pos[envs_idx] = self.link.get_pos(envs_idx, relative=False)[..., None, :]
+        vec[envs_idx] = transform_by_quat(v=self.read(envs_idx) * self._options.debug_scale, quat=link_quat)[
+            ..., None, :
+        ]
+        return markers

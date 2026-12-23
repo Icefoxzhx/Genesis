@@ -5,15 +5,16 @@ import torch
 import genesis as gs
 from genesis.utils.misc import tensor_to_array
 
-from ..utils import assert_allclose
+from ..utils.assertions import assert_allclose
 from .utils import make_diff_scene_pair
 
 
-@pytest.mark.required
-@pytest.mark.parametrize("backend", [gs.cpu, gs.gpu])
+@pytest.mark.parametrize("backend", [pytest.param(gs.cpu, marks=pytest.mark.required), gs.gpu])
 @pytest.mark.parametrize("control_target", ["init_vel", "control_force"])
 @pytest.mark.debug(False)
-def test_reference_trajectory_recovery_converges(control_target, grad_cartpole, show_viewer):
+# Skip per-entry FD over 150 Adam iterations x 32 steps; these rigid kernels are already verified by dynamics tests.
+@pytest.mark.no_adjoint_check
+def test_reference_trajectory_recovery_convergence(control_target, grad_cartpole, show_viewer):
     # Reproduce a reference cartpole trajectory by optimizing either the initial velocity or the per-step control
     # forces; every env must drive its per-env loss below both a relative-reduction and an absolute threshold. The
     # reference is exactly reproducible, so a correct gradient lets Adam crush the loss to its optimizer plateau
@@ -41,16 +42,22 @@ def test_reference_trajectory_recovery_converges(control_target, grad_cartpole, 
         for t in range(N_STEPS):
             robot_ref.control_dofs_force(target_ctrl[t])
             scene_ref.step()
-    ref_state = scene_ref.rigid_solver.get_state()
-    target_qpos = ref_state.qpos.detach().clone()
-    target_vel = ref_state.dofs_vel.detach().clone()
+    target_qpos = robot_ref.get_qpos()
+    target_vel = robot_ref.get_dofs_velocity()
 
     if control_target == "init_vel":
-        init_vel = gs.tensor(target_ctrl + rng.normal(size=(B, N_DOFS)) * 0.3, dtype=gs.tc_float, requires_grad=True)
+        init_vel = torch.tensor(
+            target_ctrl + rng.normal(size=(B, N_DOFS)) * 0.3, dtype=gs.tc_float, device=gs.device, requires_grad=True
+        )
         params = [init_vel]
     else:
         forces = [
-            gs.tensor(target_ctrl[t] + rng.normal(size=(B, N_DOFS)) * 0.1, dtype=gs.tc_float, requires_grad=True)
+            torch.tensor(
+                target_ctrl[t] + rng.normal(size=(B, N_DOFS)) * 0.1,
+                dtype=gs.tc_float,
+                device=gs.device,
+                requires_grad=True,
+            )
             for t in range(N_STEPS)
         ]
         params = forces
@@ -68,9 +75,8 @@ def test_reference_trajectory_recovery_converges(control_target, grad_cartpole, 
             for t in range(N_STEPS):
                 robot_opt.control_dofs_force(forces[t])
                 scene_opt.step()
-        state = scene_opt.rigid_solver.get_state()
-        diff_pos = (state.qpos - target_qpos).reshape(B, -1)
-        diff_vel = (state.dofs_vel - target_vel).reshape(B, -1)
+        diff_pos = robot_opt.get_qpos() - target_qpos
+        diff_vel = robot_opt.get_dofs_velocity() - target_vel
         loss_per_env = (diff_pos**2).sum(dim=-1) + (diff_vel**2).sum(dim=-1)
         loss_history.append(tensor_to_array(loss_per_env).copy())
         loss_per_env.sum().backward()
@@ -86,15 +92,20 @@ def test_reference_trajectory_recovery_converges(control_target, grad_cartpole, 
 @pytest.mark.slow
 @pytest.mark.required
 @pytest.mark.debug(False)
-def test_goal_pose_optimization_converges(show_viewer):
-    goal_pos = gs.tensor([0.7, 1.0, 0.05])
-    goal_quat = gs.tensor([0.3, 0.2, 0.1, 0.9])
+# Skip per-entry FD over 200 Adam iterations x 100 steps; these rigid kernels are already verified by dynamics tests.
+@pytest.mark.no_adjoint_check
+def test_goal_pose_optimization_convergence(show_viewer):
+    if not gs.use_zerocopy:
+        pytest.skip("Zero-copy is not available; 200x100-step optimization is prohibitively slow without it.")
+
+    goal_pos = torch.tensor([0.7, 1.0, 0.05], dtype=gs.tc_float, device=gs.device)
+    goal_quat = torch.tensor([0.3, 0.2, 0.1, 0.9], dtype=gs.tc_float, device=gs.device)
     goal_quat = goal_quat / torch.norm(goal_quat, dim=-1, keepdim=True)
 
     scene = gs.Scene(
         sim_options=gs.options.SimOptions(
-            requires_grad=True,
             gravity=(0, 0, -1),
+            requires_grad=True,
         ),
         rigid_options=gs.options.RigidOptions(
             enable_collision=False,
@@ -108,8 +119,8 @@ def test_goal_pose_optimization_converges(show_viewer):
     )
     box = scene.add_entity(
         gs.morphs.Box(
-            pos=(0, 0, 0),
             size=(0.1, 0.1, 0.2),
+            pos=(0, 0, 0),
         ),
         surface=gs.surfaces.Default(
             color=(0.9, 0.0, 0.0, 1.0),
@@ -117,8 +128,8 @@ def test_goal_pose_optimization_converges(show_viewer):
     )
     scene.build()
 
-    init_pos = gs.tensor([0.3, 0.1, 0.28], requires_grad=True)
-    init_quat = gs.tensor([1.0, 0.0, 0.0, 0.0], requires_grad=True)
+    init_pos = torch.tensor([0.3, 0.1, 0.28], dtype=gs.tc_float, device=gs.device, requires_grad=True)
+    init_quat = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=gs.tc_float, device=gs.device, requires_grad=True)
     optimizer = torch.optim.Adam([init_pos, init_quat], lr=1e-2)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=200, eta_min=1e-3)
 
@@ -128,8 +139,7 @@ def test_goal_pose_optimization_converges(show_viewer):
         box.set_quat(init_quat)
         for _ in range(100):
             scene.step()
-        box_state = box.get_state()
-        loss = torch.abs(box_state.pos - goal_pos).sum() + torch.abs(box_state.quat - goal_quat).sum()
+        loss = torch.abs(box.get_pos() - goal_pos).sum() + torch.abs(box.get_quat() - goal_quat).sum()
         optimizer.zero_grad()
         loss.backward()
         optimizer.step()

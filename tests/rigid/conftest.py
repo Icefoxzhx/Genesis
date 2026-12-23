@@ -1,21 +1,18 @@
 import os
 import xml.etree.ElementTree as ET
 
-import numpy as np
 import pytest
-import trimesh
+from PIL import Image
 
-from genesis.utils.misc import get_assets_dir
+from ..conftest import lazy_imports
 
+# Imported on first use (see pytest_sessionstart in tests/conftest.py)
+with lazy_imports():
+    import numpy as np
+    import trimesh
 
-@pytest.fixture
-def xml_path(request, tmp_path, model_name):
-    mjcf = request.getfixturevalue(model_name)
-    xml_tree = ET.ElementTree(mjcf)
-    file_name = f"{model_name}.urdf" if mjcf.tag == "robot" else f"{model_name}.xml"
-    file_path = str(tmp_path / file_name)
-    xml_tree.write(file_path, encoding="utf-8", xml_declaration=True)
-    return file_path
+    import genesis.utils.geom as gu
+    from genesis.utils.misc import get_assets_dir
 
 
 def _build_plane_contact_model(model_name, condim, friction, plane_size):
@@ -38,11 +35,86 @@ def _add_free_body(mjcf, name, geom_type, geom_size, pos, rgba=None):
     ET.SubElement(body, "joint", name=f"{name}_root", type="free")
 
 
+def _build_fixed_base_dual_arm(shoulder_damping, right_arm_parent):
+    """Generate a URDF of a torso the world carries and two one-link arms hanging from it by damped shoulders.
+
+    The arms are mounted close enough that they overlap once they hang at rest, so that they touch when they fall under
+    gravity.
+
+    'right_arm_parent' names the link the right shoulder hangs from. Both shoulders sit at the same offset from the
+    frame of their parent, so hanging the right arm from the left one changes the kinematic tree alone.
+    """
+    robot = ET.Element("robot", name="dual_arm")
+    torso = ET.SubElement(robot, "link", name="torso")
+    inertial = ET.SubElement(torso, "inertial")
+    ET.SubElement(inertial, "mass", value="5.0")
+    ET.SubElement(inertial, "inertia", ixx="0.1", iyy="0.1", izz="0.1", ixy="0", ixz="0", iyz="0")
+    for tag in ("visual", "collision"):
+        ET.SubElement(ET.SubElement(ET.SubElement(torso, tag), "geometry"), "box", size="0.1 0.3 0.1")
+    for side, sign in (("left", 1.0), ("right", -1.0)):
+        link = ET.SubElement(robot, "link", name=f"{side}_arm")
+        inertial = ET.SubElement(link, "inertial")
+        ET.SubElement(inertial, "origin", xyz=f"{sign * 0.15} 0 0")
+        ET.SubElement(inertial, "mass", value="1.0")
+        ET.SubElement(inertial, "inertia", ixx="0.001", iyy="0.01", izz="0.01", ixy="0", ixz="0", iyz="0")
+        for tag in ("visual", "collision"):
+            geom_prop = ET.SubElement(link, tag)
+            ET.SubElement(geom_prop, "origin", xyz=f"{sign * 0.15} 0 0")
+            ET.SubElement(ET.SubElement(geom_prop, "geometry"), "box", size="0.3 0.12 0.12")
+        joint = ET.SubElement(robot, "joint", name=f"{side}_shoulder", type="revolute")
+        ET.SubElement(joint, "parent", link="torso" if side == "left" else right_arm_parent)
+        ET.SubElement(joint, "child", link=f"{side}_arm")
+        ET.SubElement(joint, "origin", xyz=f"{sign * 0.05} 0 0")
+        ET.SubElement(joint, "axis", xyz="0 1 0")
+        ET.SubElement(joint, "limit", lower="-3.14", upper="3.14", effort="100", velocity="10")
+        ET.SubElement(joint, "dynamics", damping=str(shoulder_damping))
+    return ET.tostring(robot, encoding="unicode")
+
+
+@pytest.fixture(scope="session")
+def fixed_base_dual_arm():
+    return _build_fixed_base_dual_arm(shoulder_damping=0.5, right_arm_parent="torso")
+
+
+@pytest.fixture(scope="session")
+def fixed_base_dual_arm_high_damping():
+    return _build_fixed_base_dual_arm(shoulder_damping=1.0, right_arm_parent="torso")
+
+
+@pytest.fixture(scope="session")
+def fixed_base_dual_arm_chained():
+    return _build_fixed_base_dual_arm(shoulder_damping=0.5, right_arm_parent="left_arm")
+
+
 @pytest.fixture(scope="session")
 def box_plan():
     """Generate an MJCF model for a box on a plane."""
     mjcf = _build_plane_contact_model("box_plan", condim="3", friction="1. 0.5 0.5", plane_size="40. 40. 40.")
     _add_free_body(mjcf, name="box", geom_type="box", geom_size="0.2 0.2 0.2", pos="0. 0. 0.3")
+    return mjcf
+
+
+@pytest.fixture(scope="session")
+def free_boxes_and_slider():
+    """Generate an MJCF model for two free boxes a thousandfold apart in mass resting on a plane, each with an off-
+    center inertial frame, and a box sliding on the world along one axis with a rotor armature.
+    """
+    mjcf = _build_plane_contact_model(
+        "free_boxes_and_slider", condim="3", friction="1. 0.5 0.5", plane_size="40. 40. 40."
+    )
+    worldbody = mjcf.find("worldbody")
+    # A yaw of its own per box spreads the corner contacts along x, which is what pairs them with MuJoCo's
+    for name, pos, euler, mass, inertia in (
+        ("box_left", "-0.5 0. 0.1999", "0. 0. 20.", "64.", "1.7 1.7 1.7"),
+        ("box_right", "0.5 0. 0.1999", "0. 0. -35.", "0.064", "0.0017 0.0017 0.0017"),
+    ):
+        body = ET.SubElement(worldbody, "body", name=name, pos=pos, euler=euler)
+        ET.SubElement(body, "geom", type="box", size="0.2 0.2 0.2", pos="0. 0. 0.")
+        ET.SubElement(body, "inertial", pos="0.01 -0.02 0.03", mass=mass, diaginertia=inertia)
+        ET.SubElement(body, "joint", name=f"{name}_root", type="free")
+    body = ET.SubElement(worldbody, "body", name="box_slider", pos="0. 1. 1.")
+    ET.SubElement(body, "geom", type="box", size="0.2 0.2 0.2", pos="0. 0. 0.")
+    ET.SubElement(body, "joint", name="box_slider_root", type="slide", axis="1 0 0", armature="0.1")
     return mjcf
 
 
@@ -65,6 +137,120 @@ def sphere_plane_spin():
 
 
 @pytest.fixture(scope="session")
+def humanoid_ball_floor():
+    """The humanoid model with its floor plane swapped for a large sphere. The reference engine resolves plane-capsule
+    pairs with a dedicated primitive whose analytic second cap contact the perturbation-based multi-contact cannot
+    place exactly, and any flat floor leaves a lying capsule's contact position degenerate along its axis; the
+    sphere-capsule pair is a single-contact analytic primitive in both engines and its curvature keeps the closest
+    point unique."""
+    mjcf = ET.parse(os.path.join(get_assets_dir(), "xml/humanoid.xml")).getroot()
+    floor = mjcf.find(".//worldbody/geom[@name='floor']")
+    # The sphere top sits a hair above the plane it replaces, turning the model's exact-touch rest pose into a real
+    # penetration that both engines detect from the first step. The radius keeps the floor locally flat while holding
+    # the contact coordinates near unit magnitude, where single precision still resolves them finely.
+    floor.attrib.update(type="sphere", size="5", pos="0 0 -4.9999999")
+    return mjcf
+
+
+@pytest.fixture(scope="session")
+def tet_meshball():
+    """Generate an MJCF model of three icosphere meshes falling onto a fixed tetrahedron mesh, with both meshes
+    embedded as procedural vertex lists so the two engines consume identical geometry."""
+    ball = trimesh.creation.icosphere(subdivisions=1, radius=0.1)
+    mjcf = ET.Element("mujoco", model="tet_meshball")
+    ET.SubElement(mjcf, "option", gravity="0 0 -9.81")
+    default = ET.SubElement(mjcf, "default")
+    ET.SubElement(default, "joint", damping="0.05")
+    ET.SubElement(default, "geom", friction="1 0.005 0.0001", density="500")
+    asset = ET.SubElement(mjcf, "asset")
+    ET.SubElement(asset, "mesh", name="tet", vertex="1 1 1 -1 1 -1 -1 -1 1 1 -1 -1")
+    ET.SubElement(asset, "mesh", name="icosphere", vertex=" ".join(str(c) for v in ball.vertices for c in v))
+    worldbody = ET.SubElement(mjcf, "worldbody")
+    ET.SubElement(worldbody, "geom", name="tet", type="mesh", mesh="tet")
+    # The first ball lands off the tetrahedron's symmetry plane: a centered drop leaves the deepest face an exact
+    # tie between two mirror faces, whose resolution is platform rounding in both engines.
+    for i, pos in enumerate(("0.03 0 1.2", "0.3 0 1.2", "0.3 0.29 1.2")):
+        body = ET.SubElement(worldbody, "body", name=f"ball{i + 1}", pos=pos)
+        ET.SubElement(body, "joint", name=f"root{i + 1}", type="free")
+        ET.SubElement(body, "geom", name=f"ball{i + 1}_geom", type="mesh", mesh="icosphere")
+    return mjcf
+
+
+@pytest.fixture(scope="session")
+def urdf_with_external_assets(asset_tmp_path):
+    """Generate a URDF naming a mesh and a texture by absolute paths outside the directory the model itself sits in.
+
+    Its material carries both a color and an image texture, shared by a sphere visual without texture coordinates and
+    a quad visual with them.
+    """
+    assets = asset_tmp_path / "external_assets"
+    assets.mkdir(exist_ok=True)
+    sphere_path = assets / "sphere.obj"
+    if not sphere_path.exists():
+        sphere_path.symlink_to(os.path.join(get_assets_dir(), "meshes", "sphere.obj"))
+    quad_path = assets / "textured_quad.obj"
+    quad_lines = (
+        "v 0 0 0",
+        "v 1 0 0",
+        "v 1 1 0",
+        "v 0 1 0",
+        "vt 0 0",
+        "vt 1 0",
+        "vt 1 1",
+        "vt 0 1",
+        "f 1/1 2/2 3/3",
+        "f 1/1 3/3 4/4",
+    )
+    quad_path.write_text("\n".join(quad_lines))
+    texture_path = assets / "texture.png"
+    texture = np.array(
+        [
+            [[100, 0, 255], [100, 0, 255]],
+            [[200, 0, 255], [200, 0, 255]],
+        ],
+        dtype=np.uint8,
+    )
+    Image.fromarray(texture).convert("P", palette=Image.Palette.ADAPTIVE).save(texture_path)
+    robot = ET.Element("robot", name="external_mesh_and_texture")
+    material = ET.SubElement(robot, "material", name="textured")
+    ET.SubElement(material, "color", rgba="0 1 0 1")
+    ET.SubElement(material, "texture", filename=str(texture_path))
+    link = ET.SubElement(robot, "link", name="base_link")
+    inertial = ET.SubElement(link, "inertial")
+    ET.SubElement(inertial, "mass", value="1.0")
+    ET.SubElement(inertial, "inertia", ixx="0.01", ixy="0", ixz="0", iyy="0.01", iyz="0", izz="0.01")
+    for tag in ("visual", "collision"):
+        geometry = ET.SubElement(ET.SubElement(link, tag), "geometry")
+        ET.SubElement(geometry, "mesh", filename=str(sphere_path), scale="0.05 0.05 0.05")
+    ET.SubElement(link.find("visual"), "material", name="textured")
+    quad_visual = ET.SubElement(link, "visual")
+    ET.SubElement(ET.SubElement(quad_visual, "geometry"), "mesh", filename=str(quad_path))
+    ET.SubElement(quad_visual, "material", name="textured")
+    return ET.tostring(robot, encoding="unicode")
+
+
+@pytest.fixture(scope="session")
+def urdf_with_legacy_parsed_primitives(asset_tmp_path):
+    """Generate a URDF that falls back to the legacy parser while holding a primitive collision geometry.
+
+    Its GLB collision mesh makes MuJoCo reject the model, so the legacy parser builds every collision geometry, the
+    box included. The link authors no inertial element, so its mass and inertia derive from these geometries.
+    """
+    assets = asset_tmp_path / "urdf_with_legacy_parsed_primitives"
+    assets.mkdir(exist_ok=True)
+    mesh_path = str(assets / "cube.glb")
+    trimesh.creation.box(extents=(0.05, 0.05, 0.05)).export(mesh_path)
+    urdf = ET.Element("robot", name="urdf_with_legacy_parsed_primitives")
+    link = ET.SubElement(urdf, "link", name="base_link")
+    collision = ET.SubElement(link, "collision")
+    ET.SubElement(ET.SubElement(collision, "geometry"), "box", size="0.1 0.2 0.3")
+    collision = ET.SubElement(link, "collision")
+    ET.SubElement(collision, "origin", xyz="0.5 0 0")
+    ET.SubElement(ET.SubElement(collision, "geometry"), "mesh", filename=mesh_path)
+    return urdf
+
+
+@pytest.fixture(scope="session")
 def mimic_hinges():
     mjcf = ET.Element("mujoco", model="mimic_hinges")
     ET.SubElement(mjcf, "compiler", angle="degree")
@@ -83,11 +269,164 @@ def mimic_hinges():
 
 
 @pytest.fixture(scope="session")
+def connected_boxes():
+    # The hung box starts lifted away from the fixed box by a rotation about its pivot, the top edge of the 5 mm gap
+    # between their facing sides. The welded box is held beside the fixed box by a weld between two sites at its
+    # center, which gravity leaves without torque. The frame of both free boxes stands off their center of mass.
+    fixed_pos = np.array((0.0, 0.0, 0.3))
+    pivot_pos = np.array((0.0225, 0.0, 0.02))
+    hung_angle = -1.2
+    hung_quat = gu.xyz_to_quat(np.array((0.0, hung_angle, 0.0)))
+    hung_geom_pos = np.array((0.01, 0.0, -0.015))
+    hung_pos = fixed_pos + pivot_pos - gu.transform_by_quat(np.array((-0.0225, 0.0, 0.02)) + hung_geom_pos, hung_quat)
+    welded_pos = fixed_pos + np.array((0.02, 0.12, 0.01))
+    welded_quat = gu.xyz_to_quat(np.array((0.4, -0.2, 0.7)))
+    welded_geom_pos = np.array((0.02, 0.01, 0.0))
+    site_fixed_pos = welded_pos + gu.transform_by_quat(welded_geom_pos, welded_quat) - fixed_pos
+    site_fixed_quat = gu.xyz_to_quat(np.array((0.3, 0.5, 0.0)))
+    site_welded_quat = gu.transform_quat_by_quat(site_fixed_quat, gu.inv_quat(welded_quat))
+    mjcf = ET.Element("mujoco", model="connected_boxes")
+    ET.SubElement(mjcf, "compiler", angle="radian")
+    worldbody = ET.SubElement(mjcf, "worldbody")
+    box_fixed = ET.SubElement(worldbody, "body", name="box_fixed", pos=" ".join(map(str, fixed_pos)))
+    ET.SubElement(box_fixed, "geom", type="box", size="0.02 0.02 0.02")
+    ET.SubElement(
+        box_fixed,
+        "site",
+        name="site_fixed",
+        pos=" ".join(map(str, site_fixed_pos)),
+        quat=" ".join(map(str, site_fixed_quat)),
+    )
+    box_hung = ET.SubElement(
+        worldbody, "body", name="box_hung", pos=" ".join(map(str, hung_pos)), axisangle=f"0 1 0 {hung_angle}"
+    )
+    ET.SubElement(box_hung, "freejoint")
+    ET.SubElement(box_hung, "geom", type="box", size="0.02 0.02 0.02", pos=" ".join(map(str, hung_geom_pos)))
+    box_welded = ET.SubElement(
+        worldbody, "body", name="box_welded", pos=" ".join(map(str, welded_pos)), quat=" ".join(map(str, welded_quat))
+    )
+    ET.SubElement(box_welded, "freejoint")
+    ET.SubElement(
+        box_welded, "geom", type="box", size="0.03 0.015 0.01", pos=" ".join(map(str, welded_geom_pos)), euler="0 0 0.4"
+    )
+    ET.SubElement(
+        box_welded,
+        "site",
+        name="site_welded",
+        pos=" ".join(map(str, welded_geom_pos)),
+        quat=" ".join(map(str, site_welded_quat)),
+    )
+    equality = ET.SubElement(mjcf, "equality")
+    ET.SubElement(equality, "connect", body1="box_fixed", body2="box_hung", anchor=" ".join(map(str, pivot_pos)))
+    ET.SubElement(equality, "weld", site1="site_welded", site2="site_fixed")
+    return ET.tostring(mjcf, encoding="unicode")
+
+
+@pytest.fixture(scope="session")
+def swinging_spindle():
+    mjcf = ET.Element("mujoco", model="swinging_spindle")
+    worldbody = ET.SubElement(mjcf, "worldbody")
+    spindle = ET.SubElement(worldbody, "body", name="spindle", pos="0 0 1.0")
+    ET.SubElement(spindle, "joint", name="swing", type="hinge", axis="1 0 0")
+    ET.SubElement(spindle, "geom", type="box", size="0.01 0.01 0.3", pos="0 0 -0.3")
+    nut = ET.SubElement(spindle, "body", name="nut", pos="0 0 -0.3")
+    ET.SubElement(nut, "joint", name="travel", type="slide", axis="0 0 1")
+    ET.SubElement(nut, "joint", name="turn", type="hinge", axis="0 0 1")
+    ET.SubElement(nut, "geom", type="box", size="0.05 0.05 0.01")
+    # The spindle passes through the solid free nuts, which only stay on it because the screw stops their collision.
+    # The frame of the eccentric nut stands off its center of mass.
+    free_nut = ET.SubElement(worldbody, "body", name="free_nut", pos="0 0 0.5")
+    ET.SubElement(free_nut, "freejoint")
+    ET.SubElement(free_nut, "geom", type="box", size="0.05 0.05 0.01")
+    eccentric_nut = ET.SubElement(worldbody, "body", name="eccentric_nut", pos="0 0 0.85")
+    ET.SubElement(eccentric_nut, "freejoint")
+    ET.SubElement(eccentric_nut, "geom", type="box", size="0.05 0.05 0.01", pos="0.02 0.01 0", euler="20 0 0")
+    return ET.tostring(mjcf, encoding="unicode")
+
+
+@pytest.fixture(scope="session")
+def scaled_urdf_mimic():
+    robot = ET.Element("robot", name="scaled_urdf_mimic")
+    ET.SubElement(robot, "link", name="base")
+    joint_type_pairs = (
+        ("revolute", "revolute"),
+        ("prismatic", "prismatic"),
+        ("prismatic", "revolute"),
+        ("revolute", "prismatic"),
+    )
+    for driver_type, follower_type in joint_type_pairs:
+        pair_name = f"{driver_type}_{follower_type}"
+        for role in ("driver", "follower"):
+            link = ET.SubElement(robot, "link", name=f"{pair_name}_{role}_link")
+            inertial = ET.SubElement(link, "inertial")
+            ET.SubElement(inertial, "mass", value="1.0")
+            ET.SubElement(inertial, "inertia", ixx="0.01", ixy="0.0", ixz="0.0", iyy="0.01", iyz="0.0", izz="0.01")
+
+        driver = ET.SubElement(robot, "joint", name=f"{pair_name}_driver_joint", type=driver_type)
+        ET.SubElement(driver, "parent", link="base")
+        ET.SubElement(driver, "child", link=f"{pair_name}_driver_link")
+        ET.SubElement(driver, "axis", xyz="0 0 1")
+        ET.SubElement(driver, "limit", lower="-10", upper="10", effort="100", velocity="100")
+
+        follower = ET.SubElement(robot, "joint", name=f"{pair_name}_follower_joint", type=follower_type)
+        ET.SubElement(follower, "parent", link=f"{pair_name}_driver_link")
+        ET.SubElement(follower, "child", link=f"{pair_name}_follower_link")
+        ET.SubElement(follower, "axis", xyz="0 0 1")
+        ET.SubElement(follower, "limit", lower="-10", upper="10", effort="100", velocity="100")
+        ET.SubElement(follower, "mimic", joint=f"{pair_name}_driver_joint", multiplier="2.0", offset="0.25")
+    return ET.tostring(robot, encoding="unicode")
+
+
+@pytest.fixture(scope="session")
 def box_box():
     """Generate an MJCF model for two boxes stacked on a plane."""
     mjcf = _build_plane_contact_model("box_box", condim="3", friction="1. 0.5 0.5", plane_size="40. 40. 40.")
     _add_free_body(mjcf, name="box1", geom_type="box", geom_size="0.2 0.2 0.2", pos="0. 0. 0.2", rgba="0 1 0 0.4")
     _add_free_body(mjcf, name="box2", geom_type="box", geom_size="0.2 0.2 0.2", pos="0. 0. 0.8", rgba="0 0 1 0.4")
+    return mjcf
+
+
+@pytest.fixture(scope="session")
+def ridged_pads():
+    """Generate an MJCF model of the two pads of a parallel gripper, ridged with box nubs, sliding along y.
+
+    Each pad carries two rows of narrow box nubs along x, 5 mm apart either side of a groove, on a backing plate. The
+    faces of the nubs of both pads stand 7 mm away from the x axis at height 0.5 m, and each pad slides towards it.
+    """
+    N_COLUMNS = 160
+    PITCH = 5e-4
+    nub_size = f"{0.25 * PITCH} 0.002 0.003"
+    plate_size = f"{0.5 * N_COLUMNS * PITCH} 0.004 0.0085"
+    mjcf = ET.Element("mujoco", model="ridged_pads")
+    base = ET.SubElement(ET.SubElement(mjcf, "worldbody"), "body", name="base", pos="0 0 0.5")
+    for side, sign in (("left", 1.0), ("right", -1.0)):
+        pad = ET.SubElement(base, "body", name=side, pos=f"0 {sign * 0.007} 0")
+        ET.SubElement(pad, "joint", name=f"{side}_slide", type="slide", axis=f"0 {-sign} 0", damping="100")
+        ET.SubElement(pad, "inertial", pos="0 0 0", mass="0.1", diaginertia="1e-5 1e-5 1e-5")
+        for x in (np.arange(N_COLUMNS) - 0.5 * (N_COLUMNS - 1)) * PITCH:
+            for z in (0.0055, -0.0055):
+                ET.SubElement(pad, "geom", type="box", size=nub_size, pos=f"{x} {sign * 0.002} {z}")
+        ET.SubElement(pad, "geom", type="box", size=plate_size, pos=f"0 {sign * 0.0055} 0")
+    return mjcf
+
+
+@pytest.fixture(scope="session")
+def rim_entry_rods():
+    """Two vertical-slide rods (a 60-deg rotated square box rod and a cylindrical rod) positioned 0.2 mm above
+    x=0.005 walls with 0.1226 mm lateral overhang."""
+    OVERHANG = 0.00375 * (np.cos(np.pi / 3) + np.sin(np.pi / 3)) - 0.005
+    ROD_RADIUS = 0.005 + OVERHANG
+    QUAT_60 = f"{np.cos(np.pi / 6):.16g} 0 0 {np.sin(np.pi / 6):.16g}"
+    mjcf = ET.Element("mujoco", model="rim_entry_rods")
+    ET.SubElement(mjcf, "compiler", angle="radian")
+    worldbody = ET.SubElement(mjcf, "worldbody")
+    for name, y_offset, geom_attrs, quat in (
+        ("box", 0.0, {"type": "box", "size": "0.00375 0.00375 0.08625"}, QUAT_60),
+        ("cyl", 0.025, {"type": "cylinder", "size": f"{ROD_RADIUS:.16g} 0.08625"}, "1 0 0 0"),
+    ):
+        rod = ET.SubElement(worldbody, "body", name=f"{name}_rod", pos=f"0 {y_offset} 0.23645", quat=quat)
+        ET.SubElement(rod, "joint", name=f"{name}_slide_z", type="slide", axis="0 0 1")
+        ET.SubElement(rod, "geom", name=f"{name}_rod_geom", density="500", friction="1 0.005 0.0001", **geom_attrs)
     return mjcf
 
 
@@ -238,6 +577,30 @@ def two_aligned_hinges():
     return mjcf
 
 
+@pytest.fixture(scope="session")
+def offset_hinge_box():
+    """Generate an MJCF of a box of half extents (0.05, 0.02, 0.03) turning about a hinge along y at x = 0.1."""
+    mjcf = ET.Element("mujoco", model="offset_hinge_box")
+    body = ET.SubElement(ET.SubElement(mjcf, "worldbody"), "body", name="box", pos="0 0 1")
+    ET.SubElement(body, "joint", type="hinge", name="hinge", pos="0.1 0 0", axis="0 1 0")
+    ET.SubElement(body, "geom", type="box", size="0.05 0.02 0.03")
+    return ET.tostring(mjcf, encoding="unicode")
+
+
+@pytest.fixture(scope="session")
+def fixed_tower():
+    """Generate a URDF of a 0.3 x 0.3 x 0.1 slab held 0.1 above a base link without geometry by a fixed joint."""
+    robot = ET.Element("robot", name="fixed_tower")
+    ET.SubElement(robot, "link", name="base")
+    slab = ET.SubElement(robot, "link", name="slab")
+    ET.SubElement(ET.SubElement(ET.SubElement(slab, "collision"), "geometry"), "box", size="0.3 0.3 0.1")
+    joint = ET.SubElement(robot, "joint", name="weld", type="fixed")
+    ET.SubElement(joint, "parent", link="base")
+    ET.SubElement(joint, "child", link="slab")
+    ET.SubElement(joint, "origin", xyz="0 0 0.1")
+    return ET.tostring(robot, encoding="unicode")
+
+
 def _build_chain_capsule_hinge(asset_tmp_path, enable_mesh):
     if enable_mesh:
         mesh_path = str(asset_tmp_path / "capsule.obj")
@@ -291,6 +654,8 @@ def _build_multi_pendulum(n, joint_damping, joint_friction):
     ET.SubElement(urdf, "link", name="base")
 
     parent_link = "base"
+    if joint_damping is not None:
+        joints_damping = np.broadcast_to(joint_damping, (n,))
     for i in range(n):
         # Continuous joint between parent and this arm
         joint = ET.SubElement(urdf, "joint", name=f"PendulumJoint_{i}", type="continuous")
@@ -299,7 +664,11 @@ def _build_multi_pendulum(n, joint_damping, joint_friction):
         ET.SubElement(joint, "parent", link=parent_link)
         ET.SubElement(joint, "child", link=f"PendulumArm_{i}")
         ET.SubElement(joint, "limit", effort=str(100.0 * (n - i)), velocity="30.0")
-        ET.SubElement(joint, "dynamics", damping=str(joint_damping), friction=str(joint_friction))
+        dynamics = ET.SubElement(joint, "dynamics")
+        if joint_damping is not None:
+            dynamics.set("damping", str(joints_damping[i]))
+        if joint_friction is not None:
+            dynamics.set("friction", str(joint_friction))
 
         # Arm link
         arm = ET.SubElement(urdf, "link", name=f"PendulumArm_{i}")
@@ -353,18 +722,239 @@ def double_pendulum():
     return _build_multi_pendulum(n=2, joint_damping=0.0, joint_friction=0.0)
 
 
+def _add_sphere_link(urdf, link_name, geom_pos, mass=None, inertia=None, inertial_pos=None):
+    """Append a link carrying a single sphere geometry offset by 'geom_pos' from the link frame, optionally authoring
+    an inertial element, whose origin is left omitted unless 'inertial_pos' is given."""
+    link = ET.SubElement(urdf, "link", name=link_name)
+    if mass is not None:
+        inertial = ET.SubElement(link, "inertial")
+        if inertial_pos is not None:
+            ET.SubElement(inertial, "origin", xyz=inertial_pos, rpy="0.0 0.0 0.0")
+        ET.SubElement(inertial, "mass", value=str(mass))
+        ixx, ixy, ixz, iyy, iyz, izz = (str(value) for value in inertia)
+        ET.SubElement(inertial, "inertia", ixx=ixx, ixy=ixy, ixz=ixz, iyy=iyy, iyz=iyz, izz=izz)
+    for tag in ("visual", "collision"):
+        geom_prop = ET.SubElement(link, tag)
+        ET.SubElement(geom_prop, "origin", xyz=geom_pos, rpy="0.0 0.0 0.0")
+        ET.SubElement(ET.SubElement(geom_prop, "geometry"), "sphere", radius="0.06")
+
+
+@pytest.fixture
+def joint_with_partial_dynamics(joint_damping, joint_friction):
+    # Inertia is deliberately left undefined: recomputing it from geometry is the path along which an unset
+    # <dynamics> attribute reaches the solver instead of being replaced beforehand. The <limit> tags author no effort,
+    # a zero effort and a negative effort respectively.
+    urdf = ET.Element("robot", name="joint_with_partial_dynamics")
+    _add_sphere_link(urdf, "base_link", "0.0 0.0 0.0")
+    for i, effort in enumerate((None, "0.0", "-50.0")):
+        _add_sphere_link(urdf, f"PendulumArm_{i}", "0.0 0.0 0.09")
+        joint = ET.SubElement(urdf, "joint", name=f"PendulumJoint_{i}", type="continuous")
+        ET.SubElement(joint, "origin", xyz="0.0 0.0 0.0", rpy="0.0 0.0 0.0")
+        ET.SubElement(joint, "axis", xyz="1 0 0")
+        ET.SubElement(joint, "parent", link="base_link")
+        ET.SubElement(joint, "child", link=f"PendulumArm_{i}")
+        limit = ET.SubElement(joint, "limit", velocity="30.0")
+        if effort is not None:
+            limit.set("effort", effort)
+        dynamics = ET.SubElement(joint, "dynamics")
+        if joint_damping is not None:
+            dynamics.set("damping", str(joint_damping))
+        if joint_friction is not None:
+            dynamics.set("friction", str(joint_friction))
+    return urdf
+
+
 @pytest.fixture(scope="session")
 def undefined_inertia():
     """Generate a URDF with a single link that has no inertial element."""
     urdf = ET.Element("robot", name="undefined_inertia")
-    link = ET.SubElement(urdf, "link", name="base_link")
-    visual = ET.SubElement(link, "visual")
-    geometry = ET.SubElement(visual, "geometry")
-    ET.SubElement(geometry, "sphere", radius="0.03")
-    collision = ET.SubElement(link, "collision")
-    geometry = ET.SubElement(collision, "geometry")
-    ET.SubElement(geometry, "sphere", radius="0.03")
-    return urdf
+    _add_sphere_link(urdf, "base_link", "0.0 0.0 0.09")
+    return ET.tostring(urdf, encoding="unicode")
+
+
+@pytest.fixture(scope="session")
+def undefined_inertia_arm():
+    """Generate a URDF of two links joined by a revolute joint, neither authoring an inertial element."""
+    urdf = ET.Element("robot", name="undefined_inertia_arm")
+    _add_sphere_link(urdf, "base_link", "0.0 0.0 0.0")
+    _add_sphere_link(urdf, "tip_link", "0.0 0.0 0.09")
+    joint = ET.SubElement(urdf, "joint", name="elbow", type="continuous")
+    ET.SubElement(joint, "origin", xyz="0.0 0.0 0.2", rpy="0.0 0.0 0.0")
+    ET.SubElement(joint, "axis", xyz="1 0 0")
+    ET.SubElement(joint, "parent", link="base_link")
+    ET.SubElement(joint, "child", link="tip_link")
+    ET.SubElement(joint, "limit", effort="100.0", velocity="30.0")
+    return ET.tostring(urdf, encoding="unicode")
+
+
+@pytest.fixture(scope="session")
+def implicit_inertial_origin():
+    """Generate a URDF with an authored inertia whose origin is omitted. Its geometry is offset far enough from the
+    link frame that the resolved center of mass falls outside the geometry bounding box."""
+    urdf = ET.Element("robot", name="implicit_inertial_origin")
+    _add_sphere_link(urdf, "base_link", "0.0 0.0 0.09", mass=2.5, inertia=(0.11, 0.01, 0.02, 0.22, 0.03, 0.30))
+    return ET.tostring(urdf, encoding="unicode")
+
+
+@pytest.fixture(scope="session")
+def sliding_ball_pair():
+    """Build a URDF of two spheres joined by a prismatic joint, each carrying the requested mass and the inertia of a
+    sphere of that mass, so a pair authored at one set of masses can be compared against a pair brought to it."""
+
+    def build(base_mass, tip_mass):
+        radius = 0.06
+        urdf = ET.Element("robot", name="sliding_ball_pair")
+        for name, mass in (("base_link", base_mass), ("tip_link", tip_mass)):
+            inertia = 0.4 * mass * radius**2
+            _add_sphere_link(urdf, name, "0.0 0.0 0.0", mass=mass, inertia=(inertia, 0.0, 0.0, inertia, 0.0, inertia))
+        joint = ET.SubElement(urdf, "joint", name="slide", type="prismatic")
+        ET.SubElement(joint, "parent", link="base_link")
+        ET.SubElement(joint, "child", link="tip_link")
+        ET.SubElement(joint, "origin", xyz="0.0 0.0 0.2", rpy="0.0 0.0 0.0")
+        ET.SubElement(joint, "axis", xyz="0.0 0.0 1.0")
+        ET.SubElement(joint, "limit", lower="-0.1", upper="0.1", effort="100.0", velocity="10.0")
+        return ET.tostring(urdf, encoding="unicode")
+
+    return build
+
+
+@pytest.fixture(scope="session")
+def free_bodies_in_one_model():
+    """Generate an MJCF holding two free bodies, i.e. one entity of two kinematic trees sharing its mass blocks. Every
+    geom states its collision bitmasks, and the first body reaches into the second through a massless geom, the pair
+    of bodies being excluded from collision."""
+    mjcf = ET.Element("mujoco")
+    worldbody = ET.SubElement(mjcf, "worldbody")
+    for i_body, mass in enumerate((1.0, 3.0)):
+        body = ET.SubElement(worldbody, "body", name=f"free_{i_body}", pos=f"{i_body} 4.0 0.4")
+        ET.SubElement(body, "freejoint")
+        ET.SubElement(body, "geom", type="box", size="0.05 0.05 0.05", mass=str(mass), contype="3", conaffinity="5")
+    ET.SubElement(
+        worldbody[0],
+        "geom",
+        type="box",
+        size="0.05 0.05 0.05",
+        pos="0.95 0.0 0.0",
+        mass="0",
+        contype="3",
+        conaffinity="5",
+    )
+    contact = ET.SubElement(mjcf, "contact")
+    ET.SubElement(contact, "exclude", body1="free_0", body2="free_1")
+    return mjcf
+
+
+@pytest.fixture(scope="session")
+def degenerate_inertials():
+    """Generate a URDF stating a degenerate inertial on several of its links: a zero mass on the root, a zero
+    mass beside geometry and an authored center of mass on a fixed child, a zero mass above a fixed child that carries
+    all of it, a zero inertia beside an authored center of mass, and a zero inertia on a fixed child. MuJoCo rejects a
+    moving body whose rigid subtree carries no inertia, so each degenerate branch either roots the robot or holds a
+    fixed child that authors one."""
+    urdf = ET.Element("robot", name="degenerate_inertials")
+    _add_sphere_link(urdf, "base_link", "0.0 0.0 0.09", mass=0.0, inertia=(0.11, 0.01, 0.02, 0.22, 0.03, 0.30))
+    _add_sphere_link(urdf, "massless_marker", "0.0 0.0 0.09", mass=0.0, inertia=(0.0,) * 6, inertial_pos="0.0 0.0 0.11")
+    _add_sphere_link(urdf, "implicit_origin", "0.0 0.0 0.09", mass=2.5, inertia=(0.11, 0.01, 0.02, 0.22, 0.03, 0.30))
+    _add_sphere_link(urdf, "no_inertial", "0.0 0.0 0.09")
+    _add_sphere_link(urdf, "connector", "0.0 0.0 0.09", mass=0.0, inertia=(0.0,) * 6)
+    _add_sphere_link(
+        urdf, "bob", "0.0 0.0 0.09", mass=1.0, inertia=(1e-3, 0.0, 0.0, 1e-3, 0.0, 1e-3), inertial_pos="0.0 0.0 0.09"
+    )
+    _add_sphere_link(urdf, "zero_inertia", "0.0 0.0 0.09", mass=2.5, inertia=(0.0,) * 6, inertial_pos="0.0 0.0 0.11")
+    _add_sphere_link(urdf, "tip", "0.0 0.0 0.09", mass=1e-5, inertia=(0.0,) * 6)
+    # Every sphere sits at the same offset from its own link frame, so that the whole robot rests flat.
+    # The revolute axis is aligned with gravity so that neither branch swings on the way down.
+    for name, origin in (("implicit_origin", "0.4 0.0 0.0"), ("connector", "-0.4 0.0 0.0")):
+        joint = ET.SubElement(urdf, "joint", name=f"{name}_joint", type="continuous")
+        ET.SubElement(joint, "origin", xyz=origin, rpy="0.0 0.0 0.0")
+        ET.SubElement(joint, "axis", xyz="0.0 0.0 1.0")
+        ET.SubElement(joint, "parent", link="base_link")
+        ET.SubElement(joint, "child", link=name)
+    # Only the four links whose sphere is left at ground level touch it, as a triangle wide enough to stand on.
+    for name, parent, origin in (
+        ("massless_marker", "base_link", "0.0 0.0 0.3"),
+        ("no_inertial", "implicit_origin", "0.0 0.0 0.3"),
+        ("bob", "connector", "0.0 0.0 0.3"),
+        ("zero_inertia", "connector", "0.0 0.4 0.0"),
+        ("tip", "zero_inertia", "0.0 0.0 0.3"),
+    ):
+        joint = ET.SubElement(urdf, "joint", name=f"{name}_joint", type="fixed")
+        ET.SubElement(joint, "origin", xyz=origin, rpy="0.0 0.0 0.0")
+        ET.SubElement(joint, "parent", link=parent)
+        ET.SubElement(joint, "child", link=name)
+    return ET.tostring(urdf, encoding="unicode")
+
+
+@pytest.fixture(scope="session")
+def zero_density_marker_mjcf():
+    """Generate an MJCF with a free body holding a jointless child body whose geom has a zero density. The two bodies
+    share one frame, so the center of mass of the child lies inside its own geometry."""
+    mjcf = ET.Element("mujoco", model="zero_density_marker")
+    worldbody = ET.SubElement(mjcf, "worldbody")
+    hull = ET.SubElement(worldbody, "body", name="hull", pos="0.0 -2.0 0.5")
+    ET.SubElement(hull, "freejoint")
+    ET.SubElement(hull, "geom", type="box", size="0.1 0.1 0.1")
+    marker = ET.SubElement(hull, "body", name="marker")
+    ET.SubElement(marker, "geom", type="sphere", size="0.05", density="0")
+    return ET.tostring(mjcf, encoding="unicode")
+
+
+@pytest.fixture(scope="session")
+def implicit_inertial_origin_chain():
+    """Generate a URDF with two fixed-jointed links, each authoring an inertia whose origin is omitted."""
+    urdf = ET.Element("robot", name="implicit_inertial_origin_chain")
+    _add_sphere_link(urdf, "base_link", "0.0 0.0 0.0", mass=2.5, inertia=(0.11, 0.01, 0.02, 0.22, 0.03, 0.30))
+    _add_sphere_link(urdf, "tip_link", "0.0 0.0 0.0", mass=1.5, inertia=(0.05, 0.0, 0.01, 0.07, 0.0, 0.09))
+    joint = ET.SubElement(urdf, "joint", name="weld", type="fixed")
+    ET.SubElement(joint, "parent", link="base_link")
+    ET.SubElement(joint, "child", link="tip_link")
+    ET.SubElement(joint, "origin", xyz="0.0 0.0 0.3", rpy="0.0 0.0 0.0")
+    return ET.tostring(urdf, encoding="unicode")
+
+
+@pytest.fixture(scope="session")
+def aligned_link_frame_urdfs():
+    """Generate two fixed-child URDF variants with nontrivial link-local frames, each mounting its child its own way."""
+    variants_joint_origin = (((0.31, -0.09, 0.11), (-0.2, 0.15, 0.35)), ((0.27, -0.05, 0.14), (0.1, -0.25, 0.2)))
+    variants_inertial = (
+        (
+            (1.0, (0.1, -0.05, 0.02), (0.0, 0.0, 0.0), (0.04, 0.05, 0.06)),
+            (0.5, (0.04, 0.02, -0.03), (0.2, -0.1, 0.3), (0.01, 0.015, 0.02)),
+        ),
+        (
+            (0.8, (-0.06, 0.04, 0.03), (0.0, 0.0, 0.0), (0.03, 0.04, 0.05)),
+            (0.4, (-0.03, 0.05, 0.02), (-0.1, 0.25, -0.2), (0.012, 0.016, 0.021)),
+        ),
+    )
+    links_geoms = (
+        ("base", ("0.04 -0.02 0.03", "0.2 -0.1 0.3"), ("-0.05 0.03 0.06", "0.4 0.1 -0.2")),
+        ("child", ("0.08 0.01 -0.02", "-0.3 0.2 0.1"), ("0.02 -0.06 0.05", "0.1 -0.4 0.3")),
+    )
+    urdfs = []
+    for i_variant, (links_inertial, (joint_pos, joint_rpy)) in enumerate(zip(variants_inertial, variants_joint_origin)):
+        urdf = ET.Element("robot", name=f"fixed_child_inertial_frame_{i_variant}")
+        for i_link, (link_name, geom_origin, vgeom_origin) in enumerate(links_geoms):
+            link = ET.SubElement(urdf, "link", name=link_name)
+            for group_tag, (origin_xyz, origin_rpy) in (("collision", geom_origin), ("visual", vgeom_origin)):
+                group = ET.SubElement(link, group_tag)
+                geometry = ET.SubElement(group, "geometry")
+                ET.SubElement(geometry, "box", size="0.3 0.2 0.15")
+                ET.SubElement(group, "origin", xyz=origin_xyz, rpy=origin_rpy)
+
+            mass, com, inertial_rpy, inertia = links_inertial[i_link]
+            inertial = ET.SubElement(link, "inertial")
+            ET.SubElement(inertial, "mass", value=str(mass))
+            ET.SubElement(inertial, "origin", xyz=" ".join(map(str, com)), rpy=" ".join(map(str, inertial_rpy)))
+            ixx, iyy, izz = inertia
+            ET.SubElement(inertial, "inertia", ixx=str(ixx), ixy="0", ixz="0", iyy=str(iyy), iyz="0", izz=str(izz))
+
+        joint = ET.SubElement(urdf, "joint", name="fixed_joint", type="fixed")
+        ET.SubElement(joint, "parent", link="base")
+        ET.SubElement(joint, "child", link="child")
+        ET.SubElement(joint, "origin", xyz=" ".join(map(str, joint_pos)), rpy=" ".join(map(str, joint_rpy)))
+        urdfs.append(ET.tostring(urdf, encoding="unicode"))
+
+    return tuple(urdfs)
 
 
 @pytest.fixture(scope="session")
@@ -455,21 +1045,6 @@ def hinge_slide():
     return mjcf
 
 
-def ellipsoid_mjcf(semi_axes, body_name="obj", joint_name="root"):
-    a, b, c = semi_axes
-    mjcf = ET.Element("mujoco", model="ellipsoid")
-    worldbody = ET.SubElement(mjcf, "worldbody")
-    body = ET.SubElement(worldbody, "body", name=body_name, pos="0 0 0.0")
-    ET.SubElement(body, "joint", name=joint_name, type="free")
-    ET.SubElement(body, "geom", type="ellipsoid", size=f"{a} {b} {c}")
-    return mjcf
-
-
-@pytest.fixture(scope="session")
-def ellipsoid():
-    return ellipsoid_mjcf((0.05, 0.05, 0.02))
-
-
 @pytest.fixture(scope="session")
 def general_actuator():
     """Generate an MJCF model with mixed actuator types: PD, general, and non-actuated."""
@@ -477,16 +1052,18 @@ def general_actuator():
     ET.SubElement(mjcf, "option", timestep="0.01")
     worldbody = ET.SubElement(mjcf, "worldbody")
     body1 = ET.SubElement(worldbody, "body", name="link1", pos="0 0 1")
-    ET.SubElement(body1, "joint", name="hinge_pd", type="hinge", axis="0 1 0", damping="0.5")
+    ET.SubElement(body1, "joint", name="hinge_pd", type="hinge", axis="0 1 0", damping="0.5", actuatorfrcrange="-20 20")
     ET.SubElement(body1, "geom", type="capsule", size="0.05 0.3", mass="1.0")
     body2 = ET.SubElement(body1, "body", name="link2", pos="0 0 -0.6")
     ET.SubElement(body2, "joint", name="hinge_general", type="hinge", axis="0 1 0", damping="0.3")
     ET.SubElement(body2, "geom", type="capsule", size="0.04 0.2", mass="0.5")
     body3 = ET.SubElement(body2, "body", name="link3", pos="0 0 -0.4")
-    ET.SubElement(body3, "joint", name="hinge_motor", type="hinge", axis="0 1 0", damping="0.2")
+    ET.SubElement(
+        body3, "joint", name="hinge_motor", type="hinge", axis="0 1 0", damping="0.2", actuatorfrcrange="-4 4"
+    )
     ET.SubElement(body3, "geom", type="capsule", size="0.03 0.15", mass="0.3")
     actuator = ET.SubElement(mjcf, "actuator")
-    ET.SubElement(actuator, "position", name="act_pd", joint="hinge_pd", kp="100")
+    ET.SubElement(actuator, "position", name="act_pd", joint="hinge_pd", kp="100", kv="2")
     ET.SubElement(
         actuator,
         "general",
@@ -496,7 +1073,9 @@ def general_actuator():
         biastype="affine",
         biasprm="0.5 -10 -1",
     )
-    ET.SubElement(actuator, "motor", name="act_motor", joint="hinge_motor", gear="5")
+    ET.SubElement(
+        actuator, "motor", name="act_motor", joint="hinge_motor", gear="5", ctrlrange="-1 1", forcerange="6 8"
+    )
     return mjcf
 
 
@@ -648,6 +1227,67 @@ def freeflyer_mjcf():
     ET.SubElement(greatgrandchild, "inertial", pos="0 0 0", mass="0.1", diaginertia="0.0001 0.0001 0.0001")
     ET.SubElement(greatgrandchild, "geom", type="sphere", size="0.01")
     return mjcf
+
+
+@pytest.fixture(scope="session")
+def trees_and_slider_mjcf():
+    """Generate an MJCF model of four kinematic trees, none of whose poses, anchors, axes or references is a default.
+
+    The first two trees are a free body with a hinged child, the second hinge with an authored armature. The third is a
+    body sliding on the world with an authored armature. The fourth chains every other joint type from a free body: a
+    ball joint, then a body moving through a hinge and a slide together, then a welded body, then a hinge, the free body
+    branching into a sliding body too. Its hinge and slide moving a body alone carry an authored armature.
+    """
+    mjcf = ET.Element("mujoco", model="trees_and_slider")
+    ET.SubElement(mjcf, "compiler", angle="degree")
+    worldbody = ET.SubElement(mjcf, "worldbody")
+    for name, pos, joint_attrs in (("tree_a", "0.1 -0.1 1", {}), ("tree_b", "1 0.1 1.1", {"armature": "0.3"})):
+        body = ET.SubElement(worldbody, "body", name=name, pos=pos, euler="10 -20 30")
+        ET.SubElement(body, "joint", type="free")
+        ET.SubElement(body, "inertial", pos="0 0 0", mass="1.0", diaginertia="0.01 0.01 0.01")
+        ET.SubElement(body, "geom", type="sphere", size="0.05", pos="0.01 -0.02 0.01")
+        child = ET.SubElement(body, "body", name=f"{name}_child", pos="0.02 0.01 0.1", euler="-15 5 25")
+        ET.SubElement(child, "joint", type="hinge", axis="0.2 1 0.3", pos="0.01 0.02 -0.01", ref="20", **joint_attrs)
+        ET.SubElement(child, "inertial", pos="0 0 0", mass="0.5", diaginertia="0.001 0.001 0.001")
+        ET.SubElement(child, "geom", type="sphere", size="0.02", pos="0.02 0.01 -0.01")
+    slider = ET.SubElement(worldbody, "body", name="slider", pos="2 0.1 1", euler="5 -8 12")
+    ET.SubElement(slider, "joint", type="slide", axis="1 0.2 -0.3", pos="0.01 0.02 0.03", ref="0.05", armature="0.3")
+    ET.SubElement(slider, "inertial", pos="0 0 0", mass="1.0", diaginertia="0.01 0.01 0.01")
+    ET.SubElement(slider, "geom", type="sphere", size="0.05", pos="-0.01 0.02 0.01")
+    base = ET.SubElement(worldbody, "body", name="chain_base", pos="3 -0.2 0.8", euler="10 -20 30")
+    ET.SubElement(base, "freejoint")
+    ET.SubElement(base, "geom", type="box", size="0.1 0.05 0.03", pos="0.02 0.01 -0.03", euler="5 -8 15")
+    ball = ET.SubElement(base, "body", name="chain_ball", pos="0.15 0.02 0.05", euler="-12 30 7")
+    ET.SubElement(ball, "joint", type="ball", axis="0.2 0.3 0.9", pos="-0.03 0.01 0.02")
+    ET.SubElement(ball, "geom", type="capsule", size="0.02 0.05", pos="0.06 -0.01 0.02", euler="3 90 -6")
+    multi = ET.SubElement(ball, "body", name="chain_multi", pos="0.12 -0.03 0.01", euler="15 9 -10")
+    ET.SubElement(multi, "joint", type="hinge", axis="0.3 -0.5 0.8", pos="0.02 0.03 -0.01", ref="25")
+    ET.SubElement(multi, "joint", type="slide", axis="-0.6 0.2 0.4", pos="0.01 -0.02 0.03", ref="0.07")
+    ET.SubElement(multi, "geom", type="sphere", size="0.03", pos="0.04 -0.02 0.01", euler="20 -15 35")
+    welded = ET.SubElement(multi, "body", name="chain_welded", pos="0.08 0.02 -0.01", euler="6 -40 20")
+    ET.SubElement(welded, "geom", type="box", size="0.02 0.02 0.02", pos="0.01 0.03 -0.02", euler="-25 10 5")
+    tip = ET.SubElement(welded, "body", name="chain_tip", pos="0.05 -0.01 0.02", euler="-18 4 27")
+    ET.SubElement(tip, "joint", type="hinge", axis="1 1 0.3", pos="0.01 0.02 -0.02", ref="-35", armature="0.3")
+    ET.SubElement(tip, "geom", type="cylinder", size="0.01 0.04", pos="0.01 0.02 0.03", euler="90 -12 8")
+    side = ET.SubElement(base, "body", name="chain_side", pos="-0.12 0.04 0.02", euler="7 -11 45")
+    ET.SubElement(side, "joint", type="slide", axis="0.1 0.6 0.8", pos="0.02 0.01 -0.01", ref="-0.05", armature="0.3")
+    ET.SubElement(side, "geom", type="box", size="0.03 0.02 0.01", pos="0.01 0.02 -0.01", euler="12 -9 4")
+    return ET.tostring(mjcf, encoding="unicode")
+
+
+@pytest.fixture(scope="session")
+def welded_to_world_mjcf():
+    """Generate an MJCF model of bodies welded to the world, which stays a link: a body, and a body carrying another."""
+    mjcf = ET.Element("mujoco", model="welded_to_world")
+    ET.SubElement(mjcf, "compiler", angle="degree")
+    worldbody = ET.SubElement(mjcf, "worldbody")
+    welded = ET.SubElement(worldbody, "body", name="welded", pos="-1 0.5 0.4", euler="15 -25 40")
+    ET.SubElement(welded, "geom", type="box", size="0.03 0.02 0.04", pos="0.01 -0.02 0.01")
+    base = ET.SubElement(worldbody, "body", name="welded_base", pos="-0.8 0.9 0.3", euler="5 30 -15")
+    ET.SubElement(base, "geom", type="box", size="0.02 0.02 0.02", pos="0.01 0.01 0.01")
+    child = ET.SubElement(base, "body", name="welded_child", pos="0.05 -0.02 0.03", euler="-20 10 35")
+    ET.SubElement(child, "geom", type="capsule", size="0.01 0.03", pos="0.01 0.02 -0.01", euler="90 0 0")
+    return ET.tostring(mjcf, encoding="unicode")
 
 
 @pytest.fixture(scope="session")
@@ -865,3 +1505,148 @@ def spring_double_pendulum():
     ET.SubElement(lower, "joint", name="elbow", type="hinge", axis="0 1 0", stiffness="20.0", damping="0")
     ET.SubElement(lower, "geom", type="capsule", fromto="0 0 0 0.2 0 0", size="0.02", density="1000")
     return ET.tostring(mjcf, encoding="unicode")
+
+
+@pytest.fixture(scope="session")
+def damped_flap():
+    """Generate an MJCF model holding a 10 g flap of 1e-6 kg m^2 inertia on a damped hinge, 2 cm above the ground
+    plane, so that a light body hits the ground from inside a kinematic tree going through the implicit damping pass."""
+    mjcf = ET.Element("mujoco")
+    worldbody = ET.SubElement(mjcf, "worldbody")
+    ET.SubElement(worldbody, "geom", type="plane", size="2 2 0.1")
+    flap = ET.SubElement(worldbody, "body", name="flap", pos="0 0 0.03")
+    ET.SubElement(flap, "joint", name="hinge", type="hinge", axis="0 1 0", damping="1e-3")
+    ET.SubElement(flap, "inertial", pos="0.05 0 0", mass="0.01", diaginertia="1e-6 1e-6 1e-6")
+    ET.SubElement(flap, "geom", type="box", pos="0.05 0 0", size="0.04 0.01 0.01", condim="6", friction="1 0.01 0.01")
+    return mjcf
+
+
+@pytest.fixture(scope="session")
+def resting_light_stick():
+    """Generate an MJCF model of a 10 g flat stick of 1e-6 kg m^2 inertia lying at ground level, with torsional and
+    rolling friction."""
+    mjcf = ET.Element("mujoco")
+    stick = ET.SubElement(ET.SubElement(mjcf, "worldbody"), "body", name="stick", pos="0 0 0.0071")
+    ET.SubElement(stick, "freejoint")
+    ET.SubElement(stick, "inertial", pos="0 0 0", mass="0.01", diaginertia="1.4e-6 2.0e-6 1.7e-6")
+    ET.SubElement(stick, "geom", type="box", size="0.04 0.0116 0.007", condim="6", friction="1 0.01 0.01")
+    return mjcf
+
+
+@pytest.fixture(scope="session")
+def damped_pendulum_and_tilted_light_capsule():
+    """Generate an MJCF model holding a damped pendulum and a 10 g capsule of 1e-6 kg m^2 inertia lying on the ground
+    with a slight tilt, so that it touches at one end first and rocks onto its length.
+
+    The capsule carries torsional and rolling friction and a stiff contact, and the joint damping puts the whole entity,
+    capsule included, through the implicit damping pass."""
+    mjcf = ET.Element("mujoco")
+    worldbody = ET.SubElement(mjcf, "worldbody")
+    arm = ET.SubElement(worldbody, "body", name="arm", pos="1.0 0 0.5")
+    ET.SubElement(arm, "joint", name="shoulder", type="hinge", axis="0 1 0", damping="0.5")
+    ET.SubElement(arm, "geom", type="capsule", fromto="0 0 0 0.3 0 0", size="0.02", density="1000")
+    capsule = ET.SubElement(worldbody, "body", name="capsule", pos="0 0 0.00701", quat="0.9939 -0.0052 0.0033 0.1102")
+    ET.SubElement(capsule, "freejoint")
+    ET.SubElement(capsule, "inertial", pos="0 0 0", mass="0.01", diaginertia="1.7e-6 1.6e-6 1.0e-6")
+    ET.SubElement(
+        capsule,
+        "geom",
+        type="capsule",
+        fromto="-0.033 0 0 0.033 0 0",
+        size="0.007",
+        condim="6",
+        friction="1.0 0.01 0.01",
+        solref="0.004 1",
+    )
+    return mjcf
+
+
+@pytest.fixture(scope="session")
+def stiff_contact_chain():
+    """Generate an MJCF model of a 16-DOF hinge chain carrying a heavy flat tip box over a stiff-contact plane."""
+    N_JOINTS = 16
+    mjcf = ET.Element("mujoco")
+    parent = ET.SubElement(mjcf, "worldbody")
+    ET.SubElement(
+        parent,
+        "geom",
+        type="plane",
+        size="6 6 0.1",
+        condim="4",
+        friction="0.4 0.005 0.0001",
+        solref="0.002 1.0",
+        solimp="0.95 0.99 0.001 0.5 2.0",
+    )
+    for i in range(N_JOINTS):
+        axis = ("0 1 0", "1 0 0", "0 0 1")[i % 3]
+        pos = "0 0 0.03" if i == 0 else "0.3 0 0"
+        mass = 10.0 if i == N_JOINTS - 1 else 0.1
+        inertia = mass * 0.0075
+        body = ET.SubElement(parent, "body", name=f"link_{i}", pos=pos)
+        ET.SubElement(body, "joint", name=f"joint_{i}", type="hinge", axis=axis)
+        if i < N_JOINTS - 1:
+            ET.SubElement(
+                body, "inertial", pos="0.15 0 0", mass=f"{mass}", diaginertia=f"{inertia} {inertia} {inertia}"
+            )
+            ET.SubElement(
+                body, "geom", type="capsule", fromto="0 0 0 0.3 0 0", size="0.02", contype="0", conaffinity="0"
+            )
+        else:
+            ET.SubElement(body, "inertial", pos="0 0 0", mass=f"{mass}", diaginertia=f"{inertia} {inertia} {inertia}")
+            ET.SubElement(
+                body,
+                "geom",
+                type="box",
+                pos="0 0 0",
+                size="0.15 0.15 0.032",
+                condim="4",
+                friction="0.4 0.005 0.0001",
+                solref="0.002 1.0",
+                solimp="0.95 0.99 0.001 0.5 2.0",
+            )
+        parent = body
+    return mjcf
+
+
+@pytest.fixture(scope="session")
+def neutral_self_collision_cases(asset_tmp_path):
+    outer_mesh = trimesh.creation.box(extents=(0.4, 0.4, 0.4))
+    inner_mesh = trimesh.creation.box(extents=(0.24, 0.24, 0.24))
+    inner_mesh.invert()
+    hollow_path = asset_tmp_path / "neutral_hollow.obj"
+    trimesh.util.concatenate([outer_mesh, inner_mesh]).export(hollow_path)
+
+    multi_path = asset_tmp_path / "neutral_multi.obj"
+    shell_a = trimesh.creation.box(extents=(0.06, 0.06, 0.06))
+    shell_b = trimesh.creation.box(extents=(0.06, 0.06, 0.06)).apply_translation([0.5, 0.0, 0.0])
+    trimesh.util.concatenate([shell_a, shell_b]).export(multi_path)
+
+    mjcf = ET.Element("mujoco", model="neutral_self_collision_cases")
+    asset = ET.SubElement(mjcf, "asset")
+    ET.SubElement(asset, "mesh", name="hollow", file=str(hollow_path))
+    ET.SubElement(asset, "mesh", name="multi", file=str(multi_path))
+    worldbody = ET.SubElement(mjcf, "worldbody")
+
+    cases = (
+        ("hollow", "2.0 0 0.5", {"type": "mesh", "mesh": "hollow"}, "0 0 1", {"type": "sphere", "size": "0.05"}),
+        ("solid", "3.5 0 0.5", {"type": "box", "size": "0.2 0.2 0.2"}, "0 0 1", {"type": "sphere", "size": "0.05"}),
+        ("enclosing", "5.0 0 0.5", {"type": "box", "size": "0.2 0.2 0.2"}, "0 0 1", {"type": "mesh", "mesh": "multi"}),
+        (
+            "grazing",
+            "6.5 0 0.5",
+            {"type": "box", "size": "0.2 0.2 0.2"},
+            "0.25 0 1",
+            {"type": "box", "size": "0.05 0.05 0.05"},
+        ),
+    )
+    for prefix, base_pos, base_geom, mid_pos, tip_geom in cases:
+        body_base = ET.SubElement(worldbody, "body", name=f"{prefix}_box", pos=base_pos)
+        ET.SubElement(body_base, "geom", **base_geom)
+        body_mid = ET.SubElement(body_base, "body", name=f"{prefix}_mid", pos=mid_pos)
+        ET.SubElement(body_mid, "joint", name=f"{prefix}_j1", type="hinge", axis="0 0 1")
+        ET.SubElement(body_mid, "geom", type="sphere", size="0.01")
+        body_tip = ET.SubElement(body_mid, "body", name=f"{prefix}_tip", pos="0 0 -1")
+        ET.SubElement(body_tip, "joint", name=f"{prefix}_j2", type="slide", axis="1 0 0")
+        ET.SubElement(body_tip, "geom", **tip_geom)
+
+    return mjcf

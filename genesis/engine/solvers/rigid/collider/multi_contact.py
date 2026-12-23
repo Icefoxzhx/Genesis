@@ -3,36 +3,36 @@ Multi-contact detection for collision handling.
 
 This module contains the multi-contact detection algorithm based on
 Sutherland-Hodgman polygon clipping for finding multiple contact points
-between colliding geometric entities (face-face, edge-face pairs).
+between colliding geometric features (face-face, edge-face pairs).
 """
 
 import quadrants as qd
 
 import genesis as gs
 import genesis.utils.geom as gu
-import genesis.utils.array_class as array_class
+from genesis.engine.solvers.rigid.data import DynInfo
 
 from .constants import RETURN_CODE
-from .utils import func_is_equal_vec
+from .data import GJKInfo, GJKState
 
 
 @qd.func
 def func_multi_contact(
-    i_ga,
-    i_gb,
-    i_b,
-    i_f,
+    i_ga: int,
+    i_gb: int,
+    i_wk: int,
+    i_f: int,
     pos_a: qd.types.vector(3),
     quat_a: qd.types.vector(4),
     pos_b: qd.types.vector(3),
     quat_b: qd.types.vector(4),
-    gjk_state: array_class.GJKState,
-    dyn_info: array_class.DynInfo,
-    collider_info: array_class.ColliderInfo,
+    gjk_state: GJKState,
+    dyn_info: DynInfo,
+    gjk_info: GJKInfo,
 ):
     """
     Multi-contact detection algorithm based on Sutherland-Hodgman polygon clipping algorithm. For the two geometric
-    entities that form the minimum distance (e.g. face-face, edge-face), this function tests if the pair is
+    features that form the minimum distance (e.g. face-face, edge-face), this function tests if the pair is
     parallel, and if so, it clips one of the pair against the other to find the contact points.
 
     Parameters
@@ -45,249 +45,252 @@ def func_multi_contact(
     https://github.com/google-deepmind/mujoco/blob/7dc7a349c5ba2db2d3f8ab50a367d08e2f1afbbc/src/engine/engine_collision_gjk.c#L2112
     """
     # Get vertices of the nearest face from EPA
-    v11i = gjk_state.polytope_verts[i_b, gjk_state.polytope_faces[i_b, i_f].verts_idx[0]].id1
-    v12i = gjk_state.polytope_verts[i_b, gjk_state.polytope_faces[i_b, i_f].verts_idx[1]].id1
-    v13i = gjk_state.polytope_verts[i_b, gjk_state.polytope_faces[i_b, i_f].verts_idx[2]].id1
-    v21i = gjk_state.polytope_verts[i_b, gjk_state.polytope_faces[i_b, i_f].verts_idx[0]].id2
-    v22i = gjk_state.polytope_verts[i_b, gjk_state.polytope_faces[i_b, i_f].verts_idx[1]].id2
-    v23i = gjk_state.polytope_verts[i_b, gjk_state.polytope_faces[i_b, i_f].verts_idx[2]].id2
-    v11 = gjk_state.polytope_verts[i_b, gjk_state.polytope_faces[i_b, i_f].verts_idx[0]].obj1
-    v12 = gjk_state.polytope_verts[i_b, gjk_state.polytope_faces[i_b, i_f].verts_idx[1]].obj1
-    v13 = gjk_state.polytope_verts[i_b, gjk_state.polytope_faces[i_b, i_f].verts_idx[2]].obj1
-    v21 = gjk_state.polytope_verts[i_b, gjk_state.polytope_faces[i_b, i_f].verts_idx[0]].obj2
-    v22 = gjk_state.polytope_verts[i_b, gjk_state.polytope_faces[i_b, i_f].verts_idx[1]].obj2
-    v23 = gjk_state.polytope_verts[i_b, gjk_state.polytope_faces[i_b, i_f].verts_idx[2]].obj2
+    face_verts = gjk_state.polytope_faces.verts_idx[i_f, i_wk]
+    i_va = qd.Vector.zero(gs.qd_int, 3)
+    i_vb = qd.Vector.zero(gs.qd_int, 3)
+    v_a = qd.Matrix.zero(gs.qd_float, 3, 3)
+    v_b = qd.Matrix.zero(gs.qd_float, 3, 3)
+    for i in qd.static(range(3)):
+        i_vp = (face_verts >> (i * 8)) & 0xFF
+        i_va[i] = gjk_state.polytope_verts.vert_a_idx[i_vp, i_wk]
+        i_vb[i] = gjk_state.polytope_verts.vert_b_idx[i_vp, i_wk]
+        v_a[i, :] = gjk_state.polytope_verts.pos_a[i_vp, i_wk]
+        v_b[i, :] = gjk_state.polytope_verts.pos_b[i_vp, i_wk]
 
-    # Get the simplex dimension of geom 1 and 2
-    nface1, nface2 = 0, 0
-    for i in range(2):
-        v1i, v2i, v3i, v1, v2, v3 = v11i, v12i, v13i, v11, v12, v13
-        if i == 1:
-            v1i, v2i, v3i, v1, v2, v3 = v21i, v22i, v23i, v21, v22, v23
-
-        nface, v1i, v2i, v3i, v1, v2, v3 = func_simplex_dim(v1i, v2i, v3i, v1, v2, v3)
-        if i == 0:
-            nface1, v11i, v12i, v13i, v11, v12, v13 = nface, v1i, v2i, v3i, v1, v2, v3
+    # Get the vertex count of the simplex on geoms a and b
+    n_simplex_verts_a, n_simplex_verts_b = 0, 0
+    for i_side in range(2):
+        i_v = i_va if i_side == 0 else i_vb
+        v = v_a if i_side == 0 else v_b
+        n_simplex_verts, i_v, v = func_simplex_dim(i_v, v)
+        if i_side == 0:
+            n_simplex_verts_a, i_va, v_a = n_simplex_verts, i_v, v
         else:
-            nface2, v21i, v22i, v23i, v21, v22, v23 = nface, v1i, v2i, v3i, v1, v2, v3
-    dir = gjk_state.witness[i_b, 0].point_obj2 - gjk_state.witness[i_b, 0].point_obj1
-    dir_neg = gjk_state.witness[i_b, 0].point_obj1 - gjk_state.witness[i_b, 0].point_obj2
+            n_simplex_verts_b, i_vb, v_b = n_simplex_verts, i_v, v
+    dir = gjk_state.witness.point_b[0, i_wk] - gjk_state.witness.point_a[0, i_wk]
+    dir_neg = gjk_state.witness.point_a[0, i_wk] - gjk_state.witness.point_b[0, i_wk]
 
     # Get all possible face normals for each geom
-    nnorms1, nnorms2 = 0, 0
+    n_normals_a, n_normals_b = 0, 0
     geom_type_a = dyn_info.geoms.type[i_ga]
     geom_type_b = dyn_info.geoms.type[i_gb]
 
-    for i_g0 in range(2):
-        geom_type = geom_type_a if i_g0 == 0 else geom_type_b
-        i_g = i_ga if i_g0 == 0 else i_gb
-        nface = nface1 if i_g0 == 0 else nface2
-        v1i = v11i if i_g0 == 0 else v21i
-        v2i = v12i if i_g0 == 0 else v22i
-        v3i = v13i if i_g0 == 0 else v23i
-        t_dir = dir_neg if i_g0 == 0 else dir
+    for i_side in range(2):
+        geom_type = geom_type_a if i_side == 0 else geom_type_b
+        i_g = i_ga if i_side == 0 else i_gb
+        n_simplex_verts = n_simplex_verts_a if i_side == 0 else n_simplex_verts_b
+        i_v = i_va if i_side == 0 else i_vb
+        d = dir_neg if i_side == 0 else dir
 
-        nnorms = 0
+        n_normals = 0
         if geom_type == gs.GEOM_TYPE.BOX:
-            quat = quat_a if i_g0 == 0 else quat_b
-            nnorms = func_potential_box_normals(
-                i_g, i_b, quat, nface, v1i, v2i, v3i, t_dir, gjk_state, dyn_info, collider_info
+            quat = quat_a if i_side == 0 else quat_b
+            n_normals = func_potential_box_normals(
+                i_g, i_wk, n_simplex_verts, i_v[0], i_v[1], i_v[2], quat, d, gjk_state, dyn_info, gjk_info
             )
         elif geom_type == gs.GEOM_TYPE.MESH:
-            quat = quat_a if i_g0 == 0 else quat_b
-            nnorms = func_potential_mesh_normals(
-                i_g, i_b, quat, nface, v1i, v2i, v3i, gjk_state, dyn_info, collider_info
+            quat = quat_a if i_side == 0 else quat_b
+            n_normals = func_potential_mesh_normals(
+                i_g, i_wk, n_simplex_verts, i_v[0], i_v[1], i_v[2], quat, gjk_state, dyn_info, gjk_info
             )
 
-        for i_n in range(nnorms):
-            if i_g0 == 0:
-                gjk_state.contact_faces[i_b, i_n].normal1 = gjk_state.contact_normals[i_b, i_n].normal
-                gjk_state.contact_faces[i_b, i_n].id1 = gjk_state.contact_normals[i_b, i_n].id
-                nnorms1 = nnorms
+        for i_n in range(n_normals):
+            if i_side == 0:
+                gjk_state.contact_faces.normal_a[i_n, i_wk] = gjk_state.contact_normals.normal[i_n, i_wk]
+                gjk_state.contact_faces.face_a_idx[i_n, i_wk] = gjk_state.contact_normals.face_idx[i_n, i_wk]
+                n_normals_a = n_normals
             else:
-                gjk_state.contact_faces[i_b, i_n].normal2 = gjk_state.contact_normals[i_b, i_n].normal
-                gjk_state.contact_faces[i_b, i_n].id2 = gjk_state.contact_normals[i_b, i_n].id
-                nnorms2 = nnorms
+                gjk_state.contact_faces.normal_b[i_n, i_wk] = gjk_state.contact_normals.normal[i_n, i_wk]
+                gjk_state.contact_faces.face_b_idx[i_n, i_wk] = gjk_state.contact_normals.face_idx[i_n, i_wk]
+                n_normals_b = n_normals
 
     # Determine if any two face normals match
-    aligned_faces_idx, aligned_faces_flag = func_find_aligned_faces(i_b, nnorms1, nnorms2, gjk_state, collider_info)
-    no_multiple_contacts = False
-    edgecon1, edgecon2 = False, False
+    aligned_faces, aligned_faces_status = func_find_aligned_faces(i_wk, n_normals_a, n_normals_b, gjk_state, gjk_info)
+    is_single_contact = False
+    is_edge_a, is_edge_b = False, False
 
-    if aligned_faces_flag == RETURN_CODE.FAIL:
+    if aligned_faces_status == RETURN_CODE.FAIL:
         # No aligned faces found; check if there was edge-face collision
-        # [is_edge_face]: geom1 is edge, geom2 is face
-        # [is_face_edge]: geom1 is face, geom2 is edge
-        is_edge_face = (nface1 < 3) and (nface1 <= nface2)
-        is_face_edge = (not is_edge_face) and nface2 < 3
+        # [is_edge_face]: geom a is edge, geom b is face
+        # [is_face_edge]: geom a is face, geom b is edge
+        is_edge_face = (n_simplex_verts_a < 3) and (n_simplex_verts_a <= n_simplex_verts_b)
+        is_face_edge = (not is_edge_face) and n_simplex_verts_b < 3
 
         if is_edge_face or is_face_edge:
             i_g = i_ga if is_edge_face else i_gb
             geom_type = geom_type_a if is_edge_face else geom_type_b
-            nface = nface1 if is_edge_face else nface2
-            v1 = v11 if is_edge_face else v21
-            v2 = v12 if is_edge_face else v22
-            v1i = v11i if is_edge_face else v21i
-            v2i = v12i if is_edge_face else v22i
+            n_simplex_verts = n_simplex_verts_a if is_edge_face else n_simplex_verts_b
+            v = v_a if is_edge_face else v_b
+            i_v = i_va if is_edge_face else i_vb
+            v1, v2 = v[0, :], v[1, :]
+            i_v1, i_v2 = i_v[0], i_v[1]
 
-            nnorms = 0
+            n_normals = 0
             if geom_type == gs.GEOM_TYPE.BOX:
                 pos = pos_a if is_edge_face else pos_b
                 quat = quat_a if is_edge_face else quat_b
-                nnorms = func_potential_box_edge_normals(
-                    i_g, i_b, pos, quat, nface, v1, v2, v1i, v2i, gjk_state, dyn_info, collider_info
+                n_normals = func_potential_box_edge_normals(
+                    i_g, i_wk, n_simplex_verts, i_v1, i_v2, pos, quat, v1, v2, gjk_state, dyn_info, gjk_info
                 )
             elif geom_type == gs.GEOM_TYPE.MESH:
                 pos = pos_a if is_edge_face else pos_b
                 quat = quat_a if is_edge_face else quat_b
-                nnorms = func_potential_mesh_edge_normals(
-                    i_g, i_b, pos, quat, nface, v1, v2, v1i, v2i, gjk_state, dyn_info, collider_info
+                n_normals = func_potential_mesh_edge_normals(
+                    i_g, i_wk, n_simplex_verts, i_v1, pos, quat, v1, v2, gjk_state, dyn_info, gjk_info
                 )
 
             if is_edge_face:
-                nnorms1 = nnorms
+                n_normals_a = n_normals
             else:
-                nnorms2 = nnorms
+                n_normals_b = n_normals
 
-            if nnorms > 0:
-                for i_n in range(nnorms):
+            if n_normals > 0:
+                for i_n in range(n_normals):
                     if is_edge_face:
-                        gjk_state.contact_faces[i_b, i_n].normal1 = gjk_state.contact_normals[i_b, i_n].normal
+                        gjk_state.contact_faces.normal_a[i_n, i_wk] = gjk_state.contact_normals.normal[i_n, i_wk]
                     else:
-                        gjk_state.contact_faces[i_b, i_n].normal2 = gjk_state.contact_normals[i_b, i_n].normal
+                        gjk_state.contact_faces.normal_b[i_n, i_wk] = gjk_state.contact_normals.normal[i_n, i_wk]
 
-                    gjk_state.contact_faces[i_b, i_n].endverts = gjk_state.contact_normals[i_b, i_n].endverts
+                    gjk_state.contact_faces.endverts[i_n, i_wk] = gjk_state.contact_normals.endverts[i_n, i_wk]
 
             # Check if any of the edge normals match
-            nedges, nfaces = nnorms1, nnorms2
+            n_edges, n_faces = n_normals_a, n_normals_b
             if not is_edge_face:
-                nedges, nfaces = nfaces, nedges
-            aligned_faces_idx, aligned_edge_face_flag = func_find_aligned_edge_face(
-                i_b, nedges, nfaces, is_edge_face, gjk_state, collider_info
+                n_edges, n_faces = n_faces, n_edges
+            aligned_faces, aligned_edge_face_status = func_find_aligned_edge_face(
+                i_wk, n_edges, n_faces, gjk_state, gjk_info, is_edge_face
             )
 
-            if aligned_edge_face_flag == RETURN_CODE.FAIL:
-                no_multiple_contacts = True
+            if aligned_edge_face_status == RETURN_CODE.FAIL:
+                is_single_contact = True
             else:
                 if is_edge_face:
-                    edgecon1 = True
+                    is_edge_a = True
                 else:
-                    edgecon2 = True
+                    is_edge_b = True
         else:
             # No multiple contacts found
-            no_multiple_contacts = True
+            is_single_contact = True
 
-    if not no_multiple_contacts:
-        i, j = aligned_faces_idx[0], aligned_faces_idx[1]
+    if not is_single_contact:
+        i_n1, i_n2 = aligned_faces[0], aligned_faces[1]
 
-        # Recover matching edge or face from geoms
-        for k in range(2):
-            edgecon = edgecon1 if k == 0 else edgecon2
-            geom_type = geom_type_a if k == 0 else geom_type_b
-            i_g = i_ga if k == 0 else i_gb
+        # Recover matching edge or face from geoms, counting the vertices of the polygon of each
+        n_verts_a, n_verts_b = 0, 0
+        for i_side in range(2):
+            is_edge = is_edge_a if i_side == 0 else is_edge_b
+            geom_type = geom_type_a if i_side == 0 else geom_type_b
+            i_g = i_ga if i_side == 0 else i_gb
 
-            nface = 0
-            if edgecon:
-                if k == 0:
-                    gjk_state.contact_faces[i_b, 0].vert1 = gjk_state.polytope_verts[
-                        i_b, gjk_state.polytope_faces[i_b, i_f].verts_idx[0]
-                    ].obj1
-                    gjk_state.contact_faces[i_b, 1].vert1 = gjk_state.contact_faces[i_b, i].endverts
+            n_verts = 0
+            if is_edge:
+                i_vp0 = face_verts & 0xFF
+                if i_side == 0:
+                    gjk_state.contact_faces.pos_a[0, i_wk] = gjk_state.polytope_verts.pos_a[i_vp0, i_wk]
+                    gjk_state.contact_faces.pos_a[1, i_wk] = gjk_state.contact_faces.endverts[i_n1, i_wk]
                 else:
-                    gjk_state.contact_faces[i_b, 0].vert2 = gjk_state.polytope_verts[
-                        i_b, gjk_state.polytope_faces[i_b, i_f].verts_idx[0]
-                    ].obj2
-                    gjk_state.contact_faces[i_b, 1].vert2 = gjk_state.contact_faces[i_b, j].endverts
+                    gjk_state.contact_faces.pos_b[0, i_wk] = gjk_state.polytope_verts.pos_b[i_vp0, i_wk]
+                    # The aligned pair puts the edge index first whichever geom is the edge (see
+                    # func_find_aligned_edge_face), and endverts holds the edge geom's candidate endpoints.
+                    gjk_state.contact_faces.pos_b[1, i_wk] = gjk_state.contact_faces.endverts[i_n1, i_wk]
 
-                nface = 2
+                n_verts = 2
             else:
-                normal_face_idx = gjk_state.contact_faces[i_b, i].id1
-                if k == 0 and edgecon2:
-                    # Since [i] is the edge idx, use [j]
-                    normal_face_idx = gjk_state.contact_faces[i_b, j].id1
-                elif k == 1:
-                    normal_face_idx = gjk_state.contact_faces[i_b, j].id2
+                i_f_normal = gjk_state.contact_faces.face_a_idx[i_n1, i_wk]
+                if i_side == 0 and is_edge_b:
+                    # Since [i_n1] is the edge idx, use [i_n2]
+                    i_f_normal = gjk_state.contact_faces.face_a_idx[i_n2, i_wk]
+                elif i_side == 1:
+                    i_f_normal = gjk_state.contact_faces.face_b_idx[i_n2, i_wk]
 
                 if geom_type == gs.GEOM_TYPE.BOX:
-                    pos = pos_a if k == 0 else pos_b
-                    quat = quat_a if k == 0 else quat_b
-                    nface = func_box_face(i_g, i_b, k, normal_face_idx, pos, quat, gjk_state, dyn_info)
+                    pos = pos_a if i_side == 0 else pos_b
+                    quat = quat_a if i_side == 0 else quat_b
+                    n_verts = func_box_face(i_g, i_wk, i_side, i_f_normal, pos, quat, gjk_state, dyn_info)
                 elif geom_type == gs.GEOM_TYPE.MESH:
-                    pos = pos_a if k == 0 else pos_b
-                    quat = quat_a if k == 0 else quat_b
-                    nface = func_mesh_face(i_g, i_b, k, normal_face_idx, pos, quat, gjk_state, dyn_info)
+                    pos = pos_a if i_side == 0 else pos_b
+                    quat = quat_a if i_side == 0 else quat_b
+                    n_verts = func_mesh_face(i_wk, i_side, i_f_normal, pos, quat, gjk_state, dyn_info)
 
-            if k == 0:
-                nface1 = nface
+            if i_side == 0:
+                n_verts_a = n_verts
             else:
-                nface2 = nface
+                n_verts_b = n_verts
 
         approx_dir = gs.qd_vec3(0.0, 0.0, 0.0)
         normal = gs.qd_vec3(0.0, 0.0, 0.0)
-        if edgecon1:
-            # Face 1 is an edge, so clip face 1 against face 2
-            approx_dir = gjk_state.contact_faces[i_b, j].normal2 * dir.norm()
-            normal = gjk_state.contact_faces[i_b, j].normal2
-        elif edgecon2:
-            # Face 2 is an edge, so clip face 2 against face 1
-            approx_dir = gjk_state.contact_faces[i_b, j].normal1 * dir.norm()
-            normal = gjk_state.contact_faces[i_b, j].normal1
+        if is_edge_a:
+            # Face a is an edge, so clip face a against face b
+            approx_dir = -gjk_state.contact_faces.normal_b[i_n2, i_wk] * dir.norm()
+            normal = gjk_state.contact_faces.normal_b[i_n2, i_wk]
+        elif is_edge_b:
+            # Face b is an edge, so clip face b against face a
+            approx_dir = -gjk_state.contact_faces.normal_a[i_n2, i_wk] * dir.norm()
+            normal = gjk_state.contact_faces.normal_a[i_n2, i_wk]
         else:
             # Face-face contact
-            approx_dir = gjk_state.contact_faces[i_b, j].normal2 * dir.norm()
-            normal = gjk_state.contact_faces[i_b, i].normal1
+            approx_dir = gjk_state.contact_faces.normal_b[i_n2, i_wk] * dir.norm()
+            normal = gjk_state.contact_faces.normal_a[i_n1, i_wk]
+
+        # The reference engine keeps up to 8 contacts for a box-box pair and reduces any mesh-involved pair to the
+        # 4-contact maximum-area quadrilateral.
+        max_contacts_per_pair = 8 if geom_type_a == gs.GEOM_TYPE.BOX and geom_type_b == gs.GEOM_TYPE.BOX else 4
 
         # Clip polygon
-        func_clip_polygon(i_b, nface1, nface2, edgecon1, edgecon2, normal, approx_dir, gjk_state, collider_info)
+        func_clip_polygon(
+            i_wk, n_verts_a, n_verts_b, max_contacts_per_pair, normal, approx_dir, gjk_state, gjk_info, is_edge_a
+        )
 
 
 @qd.func
-def func_simplex_dim(v1i, v2i, v3i, v1, v2, v3):
+def func_simplex_dim(i_v: qd.types.vector(3, dtype=qd.i32), v: qd.types.matrix(3, 3)):
     """
-    Determine the dimension of the given simplex (1-3).
+    Count the distinct vertices of the given simplex (1-3).
 
-    If every point is the same, 1-dim. If two points are the same, 2-dim. If all points are different, 3-dim.
+    If every point is the same, 1 vertex. If two points are the same, 2 vertices. If all points are different, 3.
     """
-    dim = 0
-    rv1i, rv2i, rv3i = v1i, v2i, v3i
-    rv1, rv2, rv3 = v1, v2, v3
-    if v1i != v2i:
-        if (v1i == v3i) or (v2i == v3i):
+    n_verts = 0
+    i_v_out = i_v
+    v_out = v
+    if i_v[0] != i_v[1]:
+        if (i_v[0] == i_v[2]) or (i_v[1] == i_v[2]):
             # Two points are the same
-            dim = 2
+            n_verts = 2
         else:
             # All points are different
-            dim = 3
+            n_verts = 3
     else:
-        if v1i != v3i:
+        if i_v[0] != i_v[2]:
             # Two points are the same
-            dim = 2
+            n_verts = 2
             # Swap v2 and v3
-            rv2i, rv3i = rv3i, rv2i
-            rv2, rv3 = rv3, rv2
+            i_v_out[1], i_v_out[2] = i_v_out[2], i_v_out[1]
+            v_tmp = v_out[1, :]
+            v_out[1, :] = v_out[2, :]
+            v_out[2, :] = v_tmp
         else:
             # All points are the same
-            dim = 1
+            n_verts = 1
 
-    return dim, rv1i, rv2i, rv3i, rv1, rv2, rv3
+    return n_verts, i_v_out, v_out
 
 
 @qd.func
 def func_potential_box_normals(
-    i_g,
-    i_b,
+    i_g: int,
+    i_wk: int,
+    n_simplex_verts: int,
+    i_v1: int,
+    i_v2: int,
+    i_v3: int,
     quat: qd.types.vector(4),
-    dim,
-    v1,
-    v2,
-    v3,
-    dir,
-    gjk_state: array_class.GJKState,
-    dyn_info: array_class.DynInfo,
-    collider_info: array_class.ColliderInfo,
+    dir: qd.types.vector(3),
+    gjk_state: GJKState,
+    dyn_info: DynInfo,
+    gjk_info: GJKInfo,
 ):
     """
-    For a simplex defined on a box with three vertices [v1, v2, v3], we find which face normals are potentially
+    For a simplex defined on a box with three vertices [i_v1, i_v2, i_v3], we find which face normals are potentially
     related to the simplex.
 
     If the simplex is a triangle, at most one face normal is related.
@@ -296,15 +299,15 @@ def func_potential_box_normals(
 
     We identify related face normals to the simplex by checking the vertex indices of the simplex.
     Thread-safety note: Geometry index `i_g` is only used for read-only metadata access
-    (vertex start index). It does not access `geoms_state.pos` or `geoms_state.quat`.
+    (vertex start index). It does not access `dyn_state.geoms.pos` or `dyn_state.geoms.quat`.
     Note that this function only uses quat (not pos) since face normals are orientation-dependent
     but not position-dependent.
 
     """
     # Change to local vertex indices
-    v1 -= dyn_info.geoms.vert_start[i_g]
-    v2 -= dyn_info.geoms.vert_start[i_g]
-    v3 -= dyn_info.geoms.vert_start[i_g]
+    i_v1_ = i_v1 - dyn_info.geoms.vert_start[i_g]
+    i_v2_ = i_v2 - dyn_info.geoms.vert_start[i_g]
+    i_v3_ = i_v3 - dyn_info.geoms.vert_start[i_g]
 
     # Number of potential face normals
     n_normals = 0
@@ -312,75 +315,79 @@ def func_potential_box_normals(
     # Fallback if the simplex is degenerate
     is_degenerate_simplex = False
 
-    c = 0
-    xyz = gs.qd_ivec3(0, 0, 0)
-    for i in range(3):
+    i_n_next = 0
+    axes_sign = gs.qd_ivec3(0, 0, 0)
+    for i_axis in range(3):
         # 1 when every vertex has positive xyz coordinate,
         # -1 when every vertex has negative xyz coordinate,
         # 0 when vertices are mixed
-        xyz[i] = func_cmp_bit(v1, v2, v3, dim, i)
+        axes_sign[i_axis] = func_cmp_bit(i_v1_, i_v2_, i_v3_, n_simplex_verts, i_axis)
 
-    for i in range(1 if dim == 3 else 3):
+    for i_axis in range(1 if n_simplex_verts == 3 else 3):
         # Determine the normal vector in the local space
-        local_n = gs.qd_vec3(xyz[0], xyz[1], xyz[2])
-        w = 1
+        normal_local = gs.qd_vec3(axes_sign[0], axes_sign[1], axes_sign[2])
+        sign = 1
 
-        if dim == 2:
-            w = xyz[i]
+        if n_simplex_verts == 2:
+            sign = axes_sign[i_axis]
 
-        if dim == 2 or dim == 1:
-            local_n = gs.qd_vec3(0, 0, 0)
-            local_n[i] = xyz[i]
+        if n_simplex_verts == 2 or n_simplex_verts == 1:
+            normal_local = gs.qd_vec3(0, 0, 0)
+            normal_local[i_axis] = axes_sign[i_axis]
 
-        global_n = gu.qd_transform_by_quat(local_n, quat)
+        normal = gu.qd_transform_by_quat(normal_local, quat)
 
-        if dim == 3:
-            gjk_state.contact_normals[i_b, 0].normal = global_n
+        if n_simplex_verts == 3:
+            gjk_state.contact_normals.normal[0, i_wk] = normal
 
             # Note that only one of [x, y, z] could be non-zero, because the triangle is on the box face.
-            sgn = xyz.sum()
-            for j in range(3):
-                if xyz[j]:
-                    gjk_state.contact_normals[i_b, c].id = j * 2
-                    c += 1
+            sign_sum = axes_sign.sum()
+            for j_axis in range(3):
+                if axes_sign[j_axis]:
+                    gjk_state.contact_normals.face_idx[i_n_next, i_wk] = j_axis * 2
+                    i_n_next += 1
 
-            if sgn == -1:
+            if sign_sum == -1:
                 # Flip if needed
-                gjk_state.contact_normals[i_b, 0].id = gjk_state.contact_normals[i_b, 0].id + 1
+                gjk_state.contact_normals.face_idx[0, i_wk] = gjk_state.contact_normals.face_idx[0, i_wk] + 1
 
-        elif dim == 2:
-            if w:
-                if (i == 0) or (i == 1):
-                    gjk_state.contact_normals[i_b, c].normal = global_n
+        elif n_simplex_verts == 2:
+            if sign:
+                if (i_axis == 0) or (i_axis == 1):
+                    gjk_state.contact_normals.normal[i_n_next, i_wk] = normal
                 else:
-                    gjk_state.contact_normals[i_b, 1].normal = global_n
+                    gjk_state.contact_normals.normal[1, i_wk] = normal
 
-                for j in range(3):
-                    if i == j:
-                        gjk_state.contact_normals[i_b, c].id = j * 2 if xyz[j] > 0 else j * 2 + 1
+                for j_axis in range(3):
+                    if i_axis == j_axis:
+                        gjk_state.contact_normals.face_idx[i_n_next, i_wk] = (
+                            j_axis * 2 if axes_sign[j_axis] > 0 else j_axis * 2 + 1
+                        )
                         break
 
-                c += 1
+                i_n_next += 1
 
-        elif dim == 1:
-            gjk_state.contact_normals[i_b, c].normal = global_n
+        elif n_simplex_verts == 1:
+            gjk_state.contact_normals.normal[i_n_next, i_wk] = normal
 
-            for j in range(3):
-                if i == j:
-                    gjk_state.contact_normals[i_b, c].id = j * 2 if xyz[j] > 0 else j * 2 + 1
+            for j_axis in range(3):
+                if i_axis == j_axis:
+                    gjk_state.contact_normals.face_idx[i_n_next, i_wk] = (
+                        j_axis * 2 if axes_sign[j_axis] > 0 else j_axis * 2 + 1
+                    )
                     break
-            c += 1
+            i_n_next += 1
 
-    # Check [c] for detecting degenerate cases
-    if dim == 3:
-        # [c] should be 1 in normal case, but if triangle does not lie on the box face, it could be other values.
+    # Check [i_n_next] for detecting degenerate cases
+    if n_simplex_verts == 3:
+        # [i_n_next] should be 1 in normal case, but it could be other values if the triangle is off the box face.
         n_normals = 1
-        is_degenerate_simplex = c != 1
-    elif dim == 2:
-        # [c] should be 2 in normal case, but if edge does not lie on the box edge, it could be other values.
+        is_degenerate_simplex = i_n_next != 1
+    elif n_simplex_verts == 2:
+        # [i_n_next] should be 2 in normal case, but it could be other values if the edge is off the box edge.
         n_normals = 2
-        is_degenerate_simplex = c != 2
-    elif dim == 1:
+        is_degenerate_simplex = i_n_next != 2
+    elif n_simplex_verts == 1:
         n_normals = 3
         is_degenerate_simplex = False
 
@@ -388,8 +395,7 @@ def func_potential_box_normals(
     if is_degenerate_simplex:
         n_normals = (
             1
-            if func_box_normal_from_collision_normal(i_g, i_b, quat, dir, gjk_state, collider_info)
-            == RETURN_CODE.SUCCESS
+            if func_box_normal_from_collision_normal(i_wk, quat, dir, gjk_state, gjk_info) == RETURN_CODE.SUCCESS
             else 0
         )
 
@@ -397,9 +403,9 @@ def func_potential_box_normals(
 
 
 @qd.func
-def func_cmp_bit(v1, v2, v3, n, shift):
+def func_cmp_bit(i_v1: int, i_v2: int, i_v3: int, n_verts: int, shift: int):
     """
-    Compare one bit of v1 and v2 that sits at position `shift` (shift = 0 for the LSB, 1 for the next bit, ...).
+    Compare one bit of the first n_verts of i_v1, i_v2, i_v3, at position `shift` (0 for the LSB, 1 for the next bit).
 
     Returns:
     -------
@@ -409,37 +415,33 @@ def func_cmp_bit(v1, v2, v3, n, shift):
         0  if bits differ
     """
 
-    b1 = (v1 >> shift) & 1  # 0 or 1
-    b2 = (v2 >> shift) & 1  # 0 or 1
-    b3 = (v3 >> shift) & 1  # 0 or 1
+    b1 = (i_v1 >> shift) & 1  # 0 or 1
+    b2 = (i_v2 >> shift) & 1  # 0 or 1
+    b3 = (i_v3 >> shift) & 1  # 0 or 1
 
-    res = 0
-    if n == 3:
-        both_set = b1 & b2 & b3  # 1 when 11, else 0
-        both_clear = (b1 ^ 1) & (b2 ^ 1) & (b3 ^ 1)  # 1 when 00, else 0
-        res = both_set - both_clear
-    elif n == 2:
-        both_set = b1 & b2  # 1 when 11, else 0
-        both_clear = (b1 ^ 1) & (b2 ^ 1)  # 1 when 00, else 0
-        res = both_set - both_clear
-    elif n == 1:
-        both_set = b1  # 1 when 1, else 0
-        both_clear = b1 ^ 1  # 1 when 0, else 0
-        res = both_set - both_clear
+    bit_cmp = 0
+    if n_verts == 3:
+        is_all_set = b1 & b2 & b3  # 1 when 11, else 0
+        is_all_clear = (b1 ^ 1) & (b2 ^ 1) & (b3 ^ 1)  # 1 when 00, else 0
+        bit_cmp = is_all_set - is_all_clear
+    elif n_verts == 2:
+        is_all_set = b1 & b2  # 1 when 11, else 0
+        is_all_clear = (b1 ^ 1) & (b2 ^ 1)  # 1 when 00, else 0
+        bit_cmp = is_all_set - is_all_clear
+    elif n_verts == 1:
+        is_all_set = b1  # 1 when 1, else 0
+        is_all_clear = b1 ^ 1  # 1 when 0, else 0
+        bit_cmp = is_all_set - is_all_clear
 
-    return res
+    return bit_cmp
 
 
 @qd.func
 def func_box_normal_from_collision_normal(
-    i_g, i_b, quat: qd.types.vector(4), dir, gjk_state: array_class.GJKState, collider_info: array_class.ColliderInfo
+    i_wk: int, quat: qd.types.vector(4), dir: qd.types.vector(3), gjk_state: GJKState, gjk_info: GJKInfo
 ):
     """
     Among the 6 faces of the box, find the one of which normal is closest to the [dir].
-
-    Thread-safety note: Geometry index `i_g` is not used in this function at all
-    (retained for API consistency with original). It does not access `geoms_state.pos`
-    or `geoms_state.quat`.
     """
     # Every box face normal
     normals = qd.Vector(
@@ -447,37 +449,38 @@ def func_box_normal_from_collision_normal(
     )
 
     # Get local collision normal
-    local_dir = gu.qd_transform_by_quat(dir, gu.qd_inv_quat(quat))
-    local_dir = local_dir.normalized()
+    dir_local = gu.qd_transform_by_quat(dir, gu.qd_inv_quat(quat)).normalized()
 
     # Determine the closest face normal
-    flag = RETURN_CODE.FAIL
-    for i in range(6):
-        n = gs.qd_vec3(normals[3 * i + 0], normals[3 * i + 1], normals[3 * i + 2])
-        if local_dir.dot(n) > collider_info.gjk.contact_face_tol[None]:
-            flag = RETURN_CODE.SUCCESS
-            gjk_state.contact_normals[i_b, 0].normal = n
-            gjk_state.contact_normals[i_b, 0].id = i
+    status = RETURN_CODE.FAIL
+    for i_f in range(6):
+        normal = gs.qd_vec3(normals[3 * i_f + 0], normals[3 * i_f + 1], normals[3 * i_f + 2])
+        if dir_local.dot(normal) > gjk_info.CONTACT_FACE_TOL[None]:
+            status = RETURN_CODE.SUCCESS
+            # The candidate normals are compared across the two geoms, so they are stored in world frame (see
+            # func_potential_box_normals); only the face id stays local.
+            gjk_state.contact_normals.normal[0, i_wk] = gu.qd_transform_by_quat(normal, quat)
+            gjk_state.contact_normals.face_idx[0, i_wk] = i_f
             break
 
-    return flag
+    return status
 
 
 @qd.func
 def func_potential_mesh_normals(
-    i_g,
-    i_b,
+    i_g: int,
+    i_wk: int,
+    n_simplex_verts: int,
+    i_v1: int,
+    i_v2: int,
+    i_v3: int,
     quat: qd.types.vector(4),
-    dim,
-    v1,
-    v2,
-    v3,
-    gjk_state: array_class.GJKState,
-    dyn_info: array_class.DynInfo,
-    collider_info: array_class.ColliderInfo,
+    gjk_state: GJKState,
+    dyn_info: DynInfo,
+    gjk_info: GJKInfo,
 ):
     """
-    For a simplex defined on a mesh with three vertices [v1, v2, v3],
+    For a simplex defined on a mesh with three vertices [i_v1, i_v2, i_v3],
     we find which face normals are potentially related to the simplex.
 
     If the simplex is a triangle, at most one face normal is related.
@@ -488,7 +491,7 @@ def func_potential_mesh_normals(
     We identify related face normals to the simplex by checking the vertex indices of the simplex.
 
     Thread-safety note: Geometry index `i_g` is only used for read-only metadata access
-    (face start/end indices). It does not access `geoms_state.pos` or `geoms_state.quat`.
+    (face start/end indices). It does not access `dyn_state.geoms.pos` or `dyn_state.geoms.quat`.
     Note that this function only uses quat (not pos) since face normals are orientation-dependent
     but not position-dependent.
     """
@@ -498,83 +501,82 @@ def func_potential_mesh_normals(
     # Exhaustive search for the face normals
     # @TODO: This would require a lot of cost if the mesh is large. It would be better to precompute adjacency
     # information in the solver and use it here.
-    face_start = dyn_info.geoms.face_start[i_g]
-    face_end = dyn_info.geoms.face_end[i_g]
+    i_f_start = dyn_info.geoms.face_start[i_g]
+    i_f_end = dyn_info.geoms.face_end[i_g]
 
-    for i_f in range(face_start, face_end):
-        face = dyn_info.faces[i_f].verts_idx
-        has_vs = gs.qd_ivec3(0, 0, 0)
-        if v1 == face[0] or v1 == face[1] or v1 == face[2]:
-            has_vs[0] = 1
-        if v2 == face[0] or v2 == face[1] or v2 == face[2]:
-            has_vs[1] = 1
-        if v3 == face[0] or v3 == face[1] or v3 == face[2]:
-            has_vs[2] = 1
+    for i_f in range(i_f_start, i_f_end):
+        face = dyn_info.faces.verts_idx[i_f]
+        has_verts = gs.qd_ivec3(0, 0, 0)
+        if i_v1 == face[0] or i_v1 == face[1] or i_v1 == face[2]:
+            has_verts[0] = 1
+        if i_v2 == face[0] or i_v2 == face[1] or i_v2 == face[2]:
+            has_verts[1] = 1
+        if i_v3 == face[0] or i_v3 == face[1] or i_v3 == face[2]:
+            has_verts[2] = 1
 
-        compute_normal = True
-        for j in range(dim):
-            compute_normal = compute_normal and (has_vs[j] == 1)
+        is_related = True
+        for i_v_ in range(n_simplex_verts):
+            is_related = is_related and (has_verts[i_v_] == 1)
 
-        if compute_normal:
-            v1pos = dyn_info.verts.init_pos[face[0]]
-            v2pos = dyn_info.verts.init_pos[face[1]]
-            v3pos = dyn_info.verts.init_pos[face[2]]
+        if is_related:
+            face_v1 = dyn_info.verts.init_pos[face[0]]
+            face_v2 = dyn_info.verts.init_pos[face[1]]
+            face_v3 = dyn_info.verts.init_pos[face[2]]
 
             # Compute the face normal
-            n = (v2pos - v1pos).cross(v3pos - v1pos)
-            n = n.normalized()
-            n = gu.qd_transform_by_quat(n, quat)
+            normal_local = (face_v2 - face_v1).cross(face_v3 - face_v1).normalized()
+            normal = gu.qd_transform_by_quat(normal_local, quat)
 
-            gjk_state.contact_normals[i_b, n_normals].normal = n
-            gjk_state.contact_normals[i_b, n_normals].id = i_f
+            gjk_state.contact_normals.normal[n_normals, i_wk] = normal
+            gjk_state.contact_normals.face_idx[n_normals, i_wk] = i_f
             n_normals += 1
 
-            if dim == 3:
+            if n_simplex_verts == 3:
                 break
-            elif dim == 2:
+            elif n_simplex_verts == 2:
                 if n_normals == 2:
                     break
             else:
-                if n_normals == collider_info.gjk.max_contact_polygon_verts[None]:
+                if n_normals == gjk_info.max_contact_polygon_verts[None]:
                     break
 
     return n_normals
 
 
 @qd.func
-def func_find_aligned_faces(i_b, nv, nw, gjk_state: array_class.GJKState, collider_info: array_class.ColliderInfo):
+def func_find_aligned_faces(i_wk: int, n_normals_a: int, n_normals_b: int, gjk_state: GJKState, gjk_info: GJKInfo):
     """
     Find if any two faces from [contact_faces] are aligned.
     """
-    res = gs.qd_ivec2(0, 0)
-    flag = RETURN_CODE.FAIL
+    aligned_pair = gs.qd_ivec2(0, 0)
+    status = RETURN_CODE.FAIL
 
-    for i, j in qd.ndrange(nv, nw):
-        ni = gjk_state.contact_faces[i_b, i].normal1
-        nj = gjk_state.contact_faces[i_b, j].normal2
-        if ni.dot(nj) < -collider_info.gjk.contact_face_tol[None]:
-            res[0] = i
-            res[1] = j
-            flag = RETURN_CODE.SUCCESS
+    for i_na, i_nb in qd.ndrange(n_normals_a, n_normals_b):
+        normal_a = gjk_state.contact_faces.normal_a[i_na, i_wk]
+        normal_b = gjk_state.contact_faces.normal_b[i_nb, i_wk]
+        if normal_a.dot(normal_b) < -gjk_info.CONTACT_FACE_TOL[None]:
+            aligned_pair[0] = i_na
+            aligned_pair[1] = i_nb
+            status = RETURN_CODE.SUCCESS
             break
 
-    return res, flag
+    return aligned_pair, status
 
 
 @qd.func
 def func_potential_box_edge_normals(
-    i_g,
-    i_b,
+    i_g: int,
+    i_wk: int,
+    n_simplex_verts: int,
+    i_v1: int,
+    i_v2: int,
     pos: qd.types.vector(3),
     quat: qd.types.vector(4),
-    dim,
-    v1,
-    v2,
-    v1i,
-    v2i,
-    gjk_state: array_class.GJKState,
-    dyn_info: array_class.DynInfo,
-    collider_info: array_class.ColliderInfo,
+    v1: qd.types.vector(3),
+    v2: qd.types.vector(3),
+    gjk_state: GJKState,
+    dyn_info: DynInfo,
+    gjk_info: GJKInfo,
 ):
     """
     For a simplex defined on a box with two vertices [v1, v2],
@@ -586,41 +588,40 @@ def func_potential_box_edge_normals(
     We identify related edge normals to the simplex by checking the vertex indices of the simplex.
 
     Thread-safety note: Geometry index `i_g` is only used for read-only metadata access
-    (geometry size data, vertex start index). It does not access `geoms_state.pos` or
-    `geoms_state.quat`.
+    (geometry size data, vertex start index). It does not access `dyn_state.geoms.pos` or
+    `dyn_state.geoms.quat`.
     """
-    g_size_x = dyn_info.geoms.data[i_g][0] * 0.5
-    g_size_y = dyn_info.geoms.data[i_g][1] * 0.5
-    g_size_z = dyn_info.geoms.data[i_g][2] * 0.5
+    half_size_x = dyn_info.geoms.data[i_g][0] * 0.5
+    half_size_y = dyn_info.geoms.data[i_g][1] * 0.5
+    half_size_z = dyn_info.geoms.data[i_g][2] * 0.5
 
-    v1i -= dyn_info.geoms.vert_start[i_g]
-    v2i -= dyn_info.geoms.vert_start[i_g]
+    i_v1_ = i_v1 - dyn_info.geoms.vert_start[i_g]
 
     n_normals = 0
 
-    if dim == 2:
+    if n_simplex_verts == 2:
         # If the nearest face is an edge
-        gjk_state.contact_normals[i_b, 0].endverts = v2
-        gjk_state.contact_normals[i_b, 0].normal = func_safe_normalize(v2 - v1, collider_info)
+        gjk_state.contact_normals.endverts[0, i_wk] = v2
+        gjk_state.contact_normals.normal[0, i_wk] = func_safe_normalize(v2 - v1, gjk_info)
 
         n_normals = 1
-    elif dim == 1:
+    elif n_simplex_verts == 1:
         # If the nearest face is a point, consider three adjacent edges
-        x = g_size_x if (v1i & 1) else -g_size_x
-        y = g_size_y if (v1i & 2) else -g_size_y
-        z = g_size_z if (v1i & 4) else -g_size_z
+        x = half_size_x if (i_v1_ & 1) else -half_size_x
+        y = half_size_y if (i_v1_ & 2) else -half_size_y
+        z = half_size_z if (i_v1_ & 4) else -half_size_z
 
-        for i in range(3):
-            bv = gs.qd_vec3(-x, y, z)
-            if i == 1:
-                bv = gs.qd_vec3(x, -y, z)
-            elif i == 2:
-                bv = gs.qd_vec3(x, y, -z)
-            ev = gu.qd_transform_by_trans_quat(bv, pos, quat)
-            r = func_safe_normalize(ev - v1, collider_info)
+        for i_n in range(3):
+            v_adj_local = gs.qd_vec3(-x, y, z)
+            if i_n == 1:
+                v_adj_local = gs.qd_vec3(x, -y, z)
+            elif i_n == 2:
+                v_adj_local = gs.qd_vec3(x, y, -z)
+            v_adj = gu.qd_transform_by_trans_quat(v_adj_local, pos, quat)
+            d = func_safe_normalize(v_adj - v1, gjk_info)
 
-            gjk_state.contact_normals[i_b, i].endverts = ev
-            gjk_state.contact_normals[i_b, i].normal = r
+            gjk_state.contact_normals.endverts[i_n, i_wk] = v_adj
+            gjk_state.contact_normals.normal[i_n, i_wk] = d
 
         n_normals = 3
 
@@ -629,18 +630,17 @@ def func_potential_box_edge_normals(
 
 @qd.func
 def func_potential_mesh_edge_normals(
-    i_g,
-    i_b,
+    i_g: int,
+    i_wk: int,
+    n_simplex_verts: int,
+    i_v1: int,
     pos: qd.types.vector(3),
     quat: qd.types.vector(4),
-    dim,
-    v1,
-    v2,
-    v1i,
-    v2i,
-    gjk_state: array_class.GJKState,
-    dyn_info: array_class.DynInfo,
-    collider_info: array_class.ColliderInfo,
+    v1: qd.types.vector(3),
+    v2: qd.types.vector(3),
+    gjk_state: GJKState,
+    dyn_info: DynInfo,
+    gjk_info: GJKInfo,
 ):
     """
     For a simplex defined on a mesh with two vertices [v1, v2],
@@ -652,62 +652,62 @@ def func_potential_mesh_edge_normals(
     We identify related edge normals to the simplex by checking the vertex indices of the simplex.
 
     Thread-safety note: Geometry index `i_g` is only used for read-only metadata access
-    (face start/end indices). It does not access `geoms_state.pos` or `geoms_state.quat`.
+    (face start/end indices). It does not access `dyn_state.geoms.pos` or `dyn_state.geoms.quat`.
     """
     # Number of potential face normals
     n_normals = 0
 
-    if dim == 2:
+    if n_simplex_verts == 2:
         # If the nearest face is an edge
-        gjk_state.contact_normals[i_b, 0].endverts = v2
-        gjk_state.contact_normals[i_b, 0].normal = func_safe_normalize(v2 - v1, collider_info)
+        gjk_state.contact_normals.endverts[0, i_wk] = v2
+        gjk_state.contact_normals.normal[0, i_wk] = func_safe_normalize(v2 - v1, gjk_info)
 
         n_normals = 1
 
-    elif dim == 1:
+    elif n_simplex_verts == 1:
         # If the nearest face is a point, consider every adjacent edge
         # Exhaustive search for the edge normals
-        face_start = dyn_info.geoms.face_start[i_g]
-        face_end = dyn_info.geoms.face_end[i_g]
-        for i_f in range(face_start, face_end):
-            face = dyn_info.faces[i_f].verts_idx
+        i_f_start = dyn_info.geoms.face_start[i_g]
+        i_f_end = dyn_info.geoms.face_end[i_g]
+        for i_f in range(i_f_start, i_f_end):
+            face = dyn_info.faces.verts_idx[i_f]
 
-            v1_idx = -1
-            if v1i == face[0]:
-                v1_idx = 0
-            elif v1i == face[1]:
-                v1_idx = 1
-            elif v1i == face[2]:
-                v1_idx = 2
+            i_v1_ = -1
+            if i_v1 == face[0]:
+                i_v1_ = 0
+            elif i_v1 == face[1]:
+                i_v1_ = 1
+            elif i_v1 == face[2]:
+                i_v1_ = 2
 
-            if v1_idx != -1:
+            if i_v1_ != -1:
                 # Consider the next vertex of [v1] in the face
-                v2_idx = (v1_idx + 1) % 3
-                t_v2i = face[v2_idx]
+                i_v_next_ = (i_v1_ + 1) % 3
+                i_v_next = face[i_v_next_]
 
                 # Compute the edge normal
-                v2_pos = dyn_info.verts.init_pos[t_v2i]
-                v2_pos = gu.qd_transform_by_trans_quat(v2_pos, pos, quat)
-                t_res = func_safe_normalize(v2_pos - v1, collider_info)
+                v_next_local = dyn_info.verts.init_pos[i_v_next]
+                v_next = gu.qd_transform_by_trans_quat(v_next_local, pos, quat)
+                d = func_safe_normalize(v_next - v1, gjk_info)
 
-                gjk_state.contact_normals[i_b, n_normals].normal = t_res
-                gjk_state.contact_normals[i_b, n_normals].endverts = v2_pos
+                gjk_state.contact_normals.normal[n_normals, i_wk] = d
+                gjk_state.contact_normals.endverts[n_normals, i_wk] = v_next
 
                 n_normals += 1
-                if n_normals == collider_info.gjk.max_contact_polygon_verts[None]:
+                if n_normals == gjk_info.max_contact_polygon_verts[None]:
                     break
 
     return n_normals
 
 
 @qd.func
-def func_safe_normalize(v, collider_info: array_class.ColliderInfo):
+def func_safe_normalize(v: qd.types.vector(3), gjk_info: GJKInfo):
     """
     Normalize the vector [v] safely.
     """
     norm = v.norm()
 
-    if norm < collider_info.gjk.FLOAT_MIN[None]:
+    if norm < gjk_info.FLOAT_MIN[None]:
         # If the vector is too small, set it to a default value
         v[0] = 1.0
         v[1] = 0.0
@@ -721,300 +721,337 @@ def func_safe_normalize(v, collider_info: array_class.ColliderInfo):
 
 @qd.func
 def func_find_aligned_edge_face(
-    i_b, nedge, nface, is_edge_face, gjk_state: array_class.GJKState, collider_info: array_class.ColliderInfo
+    i_wk: int, n_edges: int, n_faces: int, gjk_state: GJKState, gjk_info: GJKInfo, is_edge_face: bool
 ):
     """
     Find if an edge and face from [contact_faces] are aligned.
     """
-    res = gs.qd_ivec2(0, 0)
-    flag = RETURN_CODE.FAIL
+    aligned_pair = gs.qd_ivec2(0, 0)
+    status = RETURN_CODE.FAIL
 
-    for i, j in qd.ndrange(nedge, nface):
-        ni = gjk_state.contact_faces[i_b, i].normal1
-        nj = gjk_state.contact_faces[i_b, j].normal2
+    # Face-major search order: with several pairs inside tolerance, the reference selects the first candidate
+    # sweeping faces in the outer loop, and the manifold follows from the selected pair.
+    for i_n_face, i_n_edge in qd.ndrange(n_faces, n_edges):
+        normal_edge = gjk_state.contact_faces.normal_a[i_n_edge, i_wk]
+        normal_face = gjk_state.contact_faces.normal_b[i_n_face, i_wk]
 
         if not is_edge_face:
             # The first normal is the edge normal
-            ni = gjk_state.contact_faces[i_b, i].normal2
+            normal_edge = gjk_state.contact_faces.normal_b[i_n_edge, i_wk]
         if not is_edge_face:
             # The second normal is the face normal
-            nj = gjk_state.contact_faces[i_b, j].normal1
+            normal_face = gjk_state.contact_faces.normal_a[i_n_face, i_wk]
 
-        if qd.abs(ni.dot(nj)) < collider_info.gjk.contact_edge_tol[None]:
-            res[0] = i
-            res[1] = j
-            flag = RETURN_CODE.SUCCESS
+        if qd.abs(normal_edge.dot(normal_face)) < gjk_info.CONTACT_EDGE_TOL[None]:
+            aligned_pair[0] = i_n_edge
+            aligned_pair[1] = i_n_face
+            status = RETURN_CODE.SUCCESS
             break
 
-    return res, flag
+    return aligned_pair, status
 
 
 @qd.func
 def func_box_face(
-    i_g,
-    i_b,
-    i_o,
-    face_idx,
+    i_g: int,
+    i_wk: int,
+    i_side: int,
+    i_f: int,
     pos: qd.types.vector(3),
     quat: qd.types.vector(4),
-    gjk_state: array_class.GJKState,
-    dyn_info: array_class.DynInfo,
+    gjk_state: GJKState,
+    dyn_info: DynInfo,
 ):
     """
     Get the face vertices of the box geometry.
 
     Thread-safety note: Geometry index `i_g` is only used for read-only metadata access
-    (geometry size data). It does not access `geoms_state.pos` or `geoms_state.quat`.
+    (geometry size data). It does not access `dyn_state.geoms.pos` or `dyn_state.geoms.quat`.
     """
     g_size_x = dyn_info.geoms.data[i_g][0]
     g_size_y = dyn_info.geoms.data[i_g][1]
     g_size_z = dyn_info.geoms.data[i_g][2]
 
     # Axis to fix, 0: x, 1: y, 2: z
-    axis = face_idx // 2
+    i_axis = i_f // 2
     # Side of the fixed axis, 1: positive, -1: negative
-    side = 1 - 2 * (face_idx & 1)
+    face_sign = 1 - 2 * (i_f & 1)
 
-    nface = 4 if face_idx >= 0 and face_idx < 6 else 0
+    n_verts = 4 if i_f >= 0 and i_f < 6 else 0
 
-    vs = qd.Vector([0.0 for _ in range(3 * 4)], dt=gs.qd_float)
-    if nface:
-        for i in qd.static(range(4)):
-            b0 = i & 1
-            b1 = i >> 1
+    verts = qd.Vector([0.0 for _ in range(3 * 4)], dt=gs.qd_float)
+    if n_verts:
+        for i_v in qd.static(range(4)):
+            bit_0 = i_v & 1
+            bit_1 = i_v >> 1
             # +1, +1, -1, -1
-            su = 1 - 2 * b1
+            sign_u = 1 - 2 * bit_1
             # +1, -1, -1, +1
-            sv = 1 - 2 * (b0 ^ b1)
+            sign_v = 1 - 2 * (bit_0 ^ bit_1)
 
-            # Flip sv based on [side]
-            sv = sv * side
+            signs = gs.qd_vec3(0, 0, 0)
+            signs[i_axis] = face_sign
+            signs[(i_axis + 1) % 3] = sign_u
+            # Flip sign_v with the side of the face
+            signs[(i_axis + 2) % 3] = sign_v * face_sign
 
-            s = gs.qd_vec3(0, 0, 0)
-            s[axis] = side
-            s[(axis + 1) % 3] = su
-            s[(axis + 2) % 3] = sv
-
-            vs[3 * i + 0] = s[0] * g_size_x
-            vs[3 * i + 1] = s[1] * g_size_y
-            vs[3 * i + 2] = s[2] * g_size_z
+            verts[3 * i_v + 0] = signs[0] * g_size_x
+            verts[3 * i_v + 1] = signs[1] * g_size_y
+            verts[3 * i_v + 2] = signs[2] * g_size_z
 
     # Transform the vertices to the global coordinates
-    for i in range(nface):
-        v = gs.qd_vec3(vs[3 * i + 0], vs[3 * i + 1], vs[3 * i + 2]) * 0.5
-        v = gu.qd_transform_by_trans_quat(v, pos, quat)
-        if i_o == 0:
-            gjk_state.contact_faces[i_b, i].vert1 = v
+    for i_v in range(n_verts):
+        v_local = gs.qd_vec3(verts[3 * i_v + 0], verts[3 * i_v + 1], verts[3 * i_v + 2]) * 0.5
+        v = gu.qd_transform_by_trans_quat(v_local, pos, quat)
+        if i_side == 0:
+            gjk_state.contact_faces.pos_a[i_v, i_wk] = v
         else:
-            gjk_state.contact_faces[i_b, i].vert2 = v
+            gjk_state.contact_faces.pos_b[i_v, i_wk] = v
 
-    return nface
+    return n_verts
 
 
 @qd.func
 def func_mesh_face(
-    i_g,
-    i_b,
-    i_o,
-    face_idx,
+    i_wk: int,
+    i_side: int,
+    i_f: int,
     pos: qd.types.vector(3),
     quat: qd.types.vector(4),
-    gjk_state: array_class.GJKState,
-    dyn_info: array_class.DynInfo,
+    gjk_state: GJKState,
+    dyn_info: DynInfo,
 ):
     """
     Get the face vertices of the mesh.
-
-    Thread-safety note: Geometry index `i_g` is only used to pass through to `faces_info`
-    and `verts_info` for read-only metadata access (face vertex indices, initial positions).
-    It does not access `geoms_state.pos` or `geoms_state.quat`.
     """
-    nvert = 3
-    for i in range(nvert):
-        i_v = dyn_info.faces[face_idx].verts_idx[i]
-        v = dyn_info.verts.init_pos[i_v]
-        v = gu.qd_transform_by_trans_quat(v, pos, quat)
-        if i_o == 0:
-            gjk_state.contact_faces[i_b, i].vert1 = v
+    n_verts = 3
+    for i_v_ in range(n_verts):
+        i_v = dyn_info.faces.verts_idx[i_f][i_v_]
+        v_local = dyn_info.verts.init_pos[i_v]
+        v = gu.qd_transform_by_trans_quat(v_local, pos, quat)
+        if i_side == 0:
+            gjk_state.contact_faces.pos_a[i_v_, i_wk] = v
         else:
-            gjk_state.contact_faces[i_b, i].vert2 = v
+            gjk_state.contact_faces.pos_b[i_v_, i_wk] = v
 
-    return nvert
+    return n_verts
+
+
+@qd.func
+def func_set_witness_pair(
+    i_wk: int,
+    i_witness: int,
+    witness: qd.types.vector(3),
+    approx_dir: qd.types.vector(3),
+    gjk_state: GJKState,
+    is_edge_a: bool,
+):
+    # The clipped points lie on the subject face, which belongs to geom b except when the edge of geom a was the subject
+    # (is_edge_a): the reference swaps the witness pair in that case so each point stays on its own geom.
+    witness_clip = witness - approx_dir
+    if is_edge_a:
+        gjk_state.witness.point_a[i_witness, i_wk] = witness
+        gjk_state.witness.point_b[i_witness, i_wk] = witness_clip
+    else:
+        gjk_state.witness.point_a[i_witness, i_wk] = witness_clip
+        gjk_state.witness.point_b[i_witness, i_wk] = witness
 
 
 @qd.func
 def func_clip_polygon(
-    i_b,
-    nface1,
-    nface2,
-    edgecon1,
-    edgecon2,
-    normal,
-    approx_dir,
-    gjk_state: array_class.GJKState,
-    collider_info: array_class.ColliderInfo,
+    i_wk: int,
+    n_verts_a: int,
+    n_verts_b: int,
+    max_contacts_per_pair: int,
+    normal: qd.types.vector(3),
+    approx_dir: qd.types.vector(3),
+    gjk_state: GJKState,
+    gjk_info: GJKInfo,
+    is_edge_a: bool,
 ):
     """
     Clip a polygon against the another polygon using Sutherland-Hodgman algorithm.
 
     Parameters:
     ----------
-    normal: gs.qd_vec3
+    max_contacts_per_pair: int
+        Contact budget of the pair; a clipped polygon with more vertices reduces to its maximum-area quadrilateral
+        when the budget is below 5, and truncates to the budget otherwise.
+    normal: qd.types.vector(3)
         The normal of the clipping polygon.
-    approx_dir: gs.qd_vec3
+    approx_dir: qd.types.vector(3)
         Preferred separation direction for the clipping.
     """
-    clipping_polygon = 1 if not edgecon1 else 2
-    clipping_polygon_nface = nface1 if clipping_polygon == 1 else nface2
+    i_side_clip = 1 if is_edge_a else 0
+    n_verts_clip = n_verts_a if i_side_clip == 0 else n_verts_b
 
     # The clipping polygon should be at least a triangle
-    if clipping_polygon_nface >= 3:
+    if n_verts_clip >= 3:
         # For each edge of the clipping polygon, find the half-plane that is defined by the edge and the normal.
         # The normal of half-plane is perpendicular to the edge and face normal.
-        for i in range(clipping_polygon_nface):
-            v1 = gjk_state.contact_faces[i_b, i].vert1
-            v2 = gjk_state.contact_faces[i_b, (i + 1) % clipping_polygon_nface].vert1
-            v3 = gjk_state.contact_faces[i_b, (i + 2) % clipping_polygon_nface].vert1
+        for i_edge in range(n_verts_clip):
+            v1 = gjk_state.contact_faces.pos_a[i_edge, i_wk]
+            v2 = gjk_state.contact_faces.pos_a[(i_edge + 1) % n_verts_clip, i_wk]
+            v3 = gjk_state.contact_faces.pos_a[(i_edge + 2) % n_verts_clip, i_wk]
 
-            if clipping_polygon == 2:
-                v1 = gjk_state.contact_faces[i_b, i].vert2
-                v2 = gjk_state.contact_faces[i_b, (i + 1) % clipping_polygon_nface].vert2
-                v3 = gjk_state.contact_faces[i_b, (i + 2) % clipping_polygon_nface].vert2
+            if i_side_clip == 1:
+                v1 = gjk_state.contact_faces.pos_b[i_edge, i_wk]
+                v2 = gjk_state.contact_faces.pos_b[(i_edge + 1) % n_verts_clip, i_wk]
+                v3 = gjk_state.contact_faces.pos_b[(i_edge + 2) % n_verts_clip, i_wk]
 
             # Plane normal
-            res = (v2 - v1).cross(normal)
+            normal_edge = (v2 - v1).cross(normal)
 
             # Reorient normal if needed
-            inside_v3 = func_halfspace(v1, res, v3, collider_info)
-            if not inside_v3:
-                res = -res
+            is_v3_inside = func_is_in_halfspace(v1, normal_edge, v3, gjk_info)
+            if not is_v3_inside:
+                normal_edge = -normal_edge
 
-            gjk_state.contact_halfspaces[i_b, i].normal = res
+            gjk_state.contact_halfspaces.normal[i_edge, i_wk] = normal_edge
 
             # Plane distance
-            gjk_state.contact_halfspaces[i_b, i].dist = v1.dot(res)
+            gjk_state.contact_halfspaces.dist[i_edge, i_wk] = v1.dot(normal_edge)
 
         # Initialize buffers to store the clipped polygons
-        nclipped = gs.qd_ivec2(0, 0)
-        nclipped[0] = nface2 if clipping_polygon == 1 else nface1
+        polygons_n_verts = gs.qd_ivec2(0, 0)
+        polygons_n_verts[0] = n_verts_b if i_side_clip == 0 else n_verts_a
 
         # These values are swapped during the clipping process.
-        pi, ci = 0, 1
+        i_poly, i_poly_next = 0, 1
 
-        for i in range(nclipped[pi]):
-            if clipping_polygon == 1:
-                gjk_state.contact_clipped_polygons[i_b, pi, i] = gjk_state.contact_faces[i_b, i].vert2
+        for i_v in range(polygons_n_verts[i_poly]):
+            if i_side_clip == 0:
+                gjk_state.contact_clipped_polygons[i_poly, i_v, i_wk] = gjk_state.contact_faces.pos_b[i_v, i_wk]
             else:
-                gjk_state.contact_clipped_polygons[i_b, pi, i] = gjk_state.contact_faces[i_b, i].vert1
+                gjk_state.contact_clipped_polygons[i_poly, i_v, i_wk] = gjk_state.contact_faces.pos_a[i_v, i_wk]
 
         # For each edge of the clipping polygon, clip the subject polygon against it.
         # Here we use the Sutherland-Hodgman algorithm.
-        for e in range(clipping_polygon_nface):
-            # Get the point [a] on the clipping polygon edge,
-            # and the normal [n] of the half-plane defined by the edge.
-            a = gjk_state.contact_faces[i_b, e].vert1
-            if clipping_polygon == 2:
-                a = gjk_state.contact_faces[i_b, e].vert2
-            n = gjk_state.contact_halfspaces[i_b, e].normal
-            d = gjk_state.contact_halfspaces[i_b, e].dist
+        for i_edge in range(n_verts_clip):
+            # Get the point [v_clip] on the clipping polygon edge,
+            # and the normal [normal_edge] of the half-plane defined by the edge.
+            v_clip = gjk_state.contact_faces.pos_a[i_edge, i_wk]
+            if i_side_clip == 1:
+                v_clip = gjk_state.contact_faces.pos_b[i_edge, i_wk]
+            normal_edge = gjk_state.contact_halfspaces.normal[i_edge, i_wk]
+            dist = gjk_state.contact_halfspaces.dist[i_edge, i_wk]
 
-            for i in range(nclipped[pi]):
-                # Get edge PQ of the subject polygon
-                P = gjk_state.contact_clipped_polygons[i_b, pi, i]
-                Q = gjk_state.contact_clipped_polygons[i_b, pi, (i + 1) % nclipped[pi]]
+            for i_v in range(polygons_n_verts[i_poly]):
+                # Get edge [v1, v2] of the subject polygon
+                v1 = gjk_state.contact_clipped_polygons[i_poly, i_v, i_wk]
+                v2 = gjk_state.contact_clipped_polygons[i_poly, (i_v + 1) % polygons_n_verts[i_poly], i_wk]
 
-                # Determine if P and Q are inside or outside the half-plane
-                inside_P = func_halfspace(a, n, P, collider_info)
-                inside_Q = func_halfspace(a, n, Q, collider_info)
+                # Determine if v1 and v2 are inside or outside the half-plane
+                is_v1_inside = func_is_in_halfspace(v_clip, normal_edge, v1, gjk_info)
+                is_v2_inside = func_is_in_halfspace(v_clip, normal_edge, v2, gjk_info)
 
-                # PQ entirely outside the clipping edge, skip
-                if not inside_P and not inside_Q:
+                # Edge entirely outside the clipping edge, skip
+                if not is_v1_inside and not is_v2_inside:
                     continue
 
-                # PQ entirely inside the clipping edge, add Q to the clipped polygon
-                if inside_P and inside_Q:
-                    gjk_state.contact_clipped_polygons[i_b, ci, nclipped[ci]] = Q
-                    nclipped[ci] += 1
+                # Edge entirely inside the clipping edge, add v2 to the clipped polygon
+                if is_v1_inside and is_v2_inside:
+                    gjk_state.contact_clipped_polygons[i_poly_next, polygons_n_verts[i_poly_next], i_wk] = v2
+                    polygons_n_verts[i_poly_next] += 1
                     continue
 
-                # PQ intersects the half-plane, add the intersection point
-                t, ip = func_plane_intersect(n, d, P, Q, collider_info)
+                # Edge intersects the half-plane, add the intersection point
+                t, intersection = func_plane_intersect(normal_edge, dist, v1, v2, gjk_info)
                 if t >= 0 and t <= 1:
-                    gjk_state.contact_clipped_polygons[i_b, ci, nclipped[ci]] = ip
-                    nclipped[ci] += 1
+                    gjk_state.contact_clipped_polygons[i_poly_next, polygons_n_verts[i_poly_next], i_wk] = intersection
+                    polygons_n_verts[i_poly_next] += 1
 
-                # If Q is inside the half-plane, add it to the clipped polygon
-                if inside_Q:
-                    gjk_state.contact_clipped_polygons[i_b, ci, nclipped[ci]] = Q
-                    nclipped[ci] += 1
+                # If v2 is inside the half-plane, add it to the clipped polygon
+                if is_v2_inside:
+                    gjk_state.contact_clipped_polygons[i_poly_next, polygons_n_verts[i_poly_next], i_wk] = v2
+                    polygons_n_verts[i_poly_next] += 1
 
             # Swap the buffers for the next edge clipping
-            pi, ci = ci, pi
+            i_poly, i_poly_next = i_poly_next, i_poly
 
             # Reset the next clipped polygon count
-            nclipped[ci] = 0
+            polygons_n_verts[i_poly_next] = 0
 
-        nclipped_polygon = nclipped[pi]
+        n_verts_clipped = polygons_n_verts[i_poly]
+        n_verts_subject = n_verts_b if i_side_clip == 0 else n_verts_a
 
-        if nclipped_polygon >= 1:
-            if collider_info.gjk.max_contacts_per_pair[None] < 5 and nclipped_polygon > 4:
+        if n_verts_clipped >= 1:
+            if max_contacts_per_pair < 5 and n_verts_clipped > 4:
                 # Approximate the clipped polygon with a convex quadrilateral
-                gjk_state.n_witness[i_b] = 4
-                rect = func_approximate_polygon_with_quad(i_b, pi, nclipped_polygon, gjk_state)
+                gjk_state.n_witnesses[i_wk] = 4
+                quad_best = func_approximate_polygon_with_quad(i_wk, i_poly, n_verts_clipped, gjk_state)
 
-                for i in range(4):
-                    witness2 = gjk_state.contact_clipped_polygons[i_b, pi, rect[i]]
-                    witness1 = witness2 - approx_dir
-                    gjk_state.witness[i_b, i].point_obj1 = witness1
-                    gjk_state.witness[i_b, i].point_obj2 = witness2
+                for i_witness in range(4):
+                    witness = gjk_state.contact_clipped_polygons[i_poly, quad_best[i_witness], i_wk]
+                    func_set_witness_pair(i_wk, i_witness, witness, approx_dir, gjk_state, is_edge_a)
 
-            elif nclipped_polygon > collider_info.gjk.max_contacts_per_pair[None]:
-                # If the number of contacts exceeds the limit,
-                # only use the first [max_contacts_per_pair] contacts.
-                gjk_state.n_witness[i_b] = collider_info.gjk.max_contacts_per_pair[None]
+            elif n_verts_clipped > max_contacts_per_pair:
+                # If the number of contacts exceeds the budget, only use the first [max_contacts_per_pair] contacts.
+                gjk_state.n_witnesses[i_wk] = max_contacts_per_pair
 
-                for i in range(collider_info.gjk.max_contacts_per_pair[None]):
-                    witness2 = gjk_state.contact_clipped_polygons[i_b, pi, i]
-                    witness1 = witness2 - approx_dir
-                    gjk_state.witness[i_b, i].point_obj1 = witness1
-                    gjk_state.witness[i_b, i].point_obj2 = witness2
+                for i_v in range(max_contacts_per_pair):
+                    witness = gjk_state.contact_clipped_polygons[i_poly, i_v, i_wk]
+                    func_set_witness_pair(i_wk, i_v, witness, approx_dir, gjk_state, is_edge_a)
+
+            elif n_verts_subject == 2 and n_verts_clipped > 2:
+                # An edge subject reduces to its two most distant clipped vertices, like the reference does: the
+                # clipping may return spurious interior points on the segment.
+                i_v_best, j_v_best = 0, 1
+                dist_sq_max = gs.qd_float(0.0)
+                for i_v in range(n_verts_clipped):
+                    for j_v in range(i_v + 1, n_verts_clipped):
+                        diff = (
+                            gjk_state.contact_clipped_polygons[i_poly, j_v, i_wk]
+                            - gjk_state.contact_clipped_polygons[i_poly, i_v, i_wk]
+                        )
+                        dist_sq = diff.dot(diff)
+                        if dist_sq > dist_sq_max:
+                            dist_sq_max = dist_sq
+                            i_v_best = i_v
+                            j_v_best = j_v
+                gjk_state.n_witnesses[i_wk] = 2
+                func_set_witness_pair(
+                    i_wk,
+                    0,
+                    gjk_state.contact_clipped_polygons[i_poly, i_v_best, i_wk],
+                    approx_dir,
+                    gjk_state,
+                    is_edge_a,
+                )
+                func_set_witness_pair(
+                    i_wk,
+                    1,
+                    gjk_state.contact_clipped_polygons[i_poly, j_v_best, i_wk],
+                    approx_dir,
+                    gjk_state,
+                    is_edge_a,
+                )
 
             else:
-                n_witness = 0
-                # Just use every contact in the clipped polygon
-                for i in range(nclipped_polygon):
-                    skip = False
-
-                    polygon_vert = gjk_state.contact_clipped_polygons[i_b, pi, i]
-
-                    # Find if there were any duplicate contacts similar to [polygon_vert]
-                    for j in range(n_witness):
-                        prev_witness = gjk_state.witness[i_b, j].point_obj2
-                        skip = func_is_equal_vec(polygon_vert, prev_witness, collider_info.gjk.FLOAT_MIN[None])
-                        if skip:
-                            break
-
-                    if not skip:
-                        gjk_state.witness[i_b, n_witness].point_obj2 = polygon_vert
-                        gjk_state.witness[i_b, n_witness].point_obj1 = polygon_vert - approx_dir
-                        n_witness += 1
-
-                gjk_state.n_witness[i_b] = n_witness
+                # Every clipped vertex is a contact, in polygon order, duplicates included, like the reference.
+                gjk_state.n_witnesses[i_wk] = n_verts_clipped
+                for i_v in range(n_verts_clipped):
+                    witness = gjk_state.contact_clipped_polygons[i_poly, i_v, i_wk]
+                    func_set_witness_pair(i_wk, i_v, witness, approx_dir, gjk_state, is_edge_a)
 
 
 @qd.func
-def func_halfspace(a, n, p, collider_info: array_class.ColliderInfo):
+def func_is_in_halfspace(
+    v_plane: qd.types.vector(3), normal: qd.types.vector(3), v: qd.types.vector(3), gjk_info: GJKInfo
+):
     """
-    Check if the point [p] is inside the half-space defined by the plane with normal [n] and point [a].
+    Return whether the point [v] is inside the half-space defined by the plane with normal [normal] and point [v_plane].
     """
-    return (p - a).dot(n) > -collider_info.gjk.FLOAT_MIN[None]
+    return (v - v_plane).dot(normal) > -gjk_info.FLOAT_MIN[None]
 
 
 @qd.func
-def func_plane_intersect(pn, pd, v1, v2, collider_info: array_class.ColliderInfo):
+def func_plane_intersect(
+    normal: qd.types.vector(3), dist: float, v1: qd.types.vector(3), v2: qd.types.vector(3), gjk_info: GJKInfo
+):
     """
     Compute the intersection point of the line segment [v1, v2]
-    with the plane defined by the normal [pn] and distance [pd].
+    with the plane defined by the normal [normal] and distance [dist].
 
     v1 + t * (v2 - v1) = intersection point
 
@@ -1023,86 +1060,80 @@ def func_plane_intersect(pn, pd, v1, v2, collider_info: array_class.ColliderInfo
     t: float
         The parameter t that defines the intersection point on the line segment.
     """
-    t = collider_info.gjk.FLOAT_MAX[None]
-    ip = gs.qd_vec3(0, 0, 0)
+    t = gjk_info.FLOAT_MAX[None]
+    intersection = gs.qd_vec3(0, 0, 0)
 
     dir = v2 - v1
-    normal_dot = pn.dot(dir)
-    if qd.abs(normal_dot) > collider_info.gjk.FLOAT_MIN[None]:
-        t = (pd - pn.dot(v1)) / normal_dot
+    normal_dot = normal.dot(dir)
+    if qd.abs(normal_dot) > gjk_info.FLOAT_MIN[None]:
+        t = (dist - normal.dot(v1)) / normal_dot
         if t >= 0 and t <= 1:
-            ip = v1 + t * dir
+            intersection = v1 + t * dir
 
-    return t, ip
-
-
-@qd.func
-def func_approximate_polygon_with_quad(i_b, polygon_start, nverts, gjk_state: array_class.GJKState):
-    """
-    Find a convex quadrilateral that approximates the given N-gon [polygon]. We find it by selecting the four
-    vertices in the polygon that form the maximum area quadrilateral.
-    """
-    i_v = gs.qd_ivec4(0, 1, 2, 3)
-    i_v0 = gs.qd_ivec4(0, 1, 2, 3)
-    m = func_quadrilateral_area(i_b, polygon_start, i_v[0], i_v[1], i_v[2], i_v[3], gjk_state)
-
-    # 1: change b, 2: change c, 3: change d
-    change_flag = 3
-
-    while True:
-        i_v0[0], i_v0[1], i_v0[2], i_v0[3] = i_v[0], i_v[1], i_v[2], i_v[3]
-        if change_flag == 3:
-            i_v0[3] = (i_v[3] + 1) % nverts
-        elif change_flag == 2:
-            i_v0[2] = (i_v[2] + 1) % nverts
-
-        # Compute the area of the quadrilateral formed by the vertices
-        m_next = func_quadrilateral_area(i_b, polygon_start, i_v0[0], i_v0[1], i_v0[2], i_v0[3], gjk_state)
-        if m_next <= m:
-            # If the area did not increase
-            if change_flag == 3:
-                if i_v[1] == i_v[0]:
-                    i_v[1] = (i_v[1] + 1) % nverts
-                if i_v[2] == i_v[1]:
-                    i_v[2] = (i_v[2] + 1) % nverts
-                if i_v[3] == i_v[2]:
-                    i_v[3] = (i_v[3] + 1) % nverts
-                # Change a if possible
-                if i_v[0] == nverts - 1:
-                    break
-                i_v[0] = (i_v[0] + 1) % nverts
-            elif change_flag == 2:
-                # Now change b
-                change_flag = 1
-            elif change_flag == 1:
-                # Now change d
-                change_flag = 3
-        else:
-            # If the area increased
-            m = m_next
-            i_v[0], i_v[1], i_v[2], i_v[3] = i_v0[0], i_v0[1], i_v0[2], i_v0[3]
-            if change_flag == 3:
-                # Now change c
-                change_flag = 2
-            elif change_flag == 2:
-                # Keep changing c
-                pass
-            elif change_flag == 1:
-                # Keep changing b
-                pass
-
-    return i_v
+    return t, intersection
 
 
 @qd.func
-def func_quadrilateral_area(i_b, i_0, i_v0, i_v1, i_v2, i_v3, gjk_state: array_class.GJKState):
+def func_approximate_polygon_with_quad(i_wk: int, i_poly: int, n_verts: int, gjk_state: GJKState):
     """
-    Compute the area of the quadrilateral formed by vertices [i_v0, i_v1, i_v2, i_v3] in the [verts] array.
-    """
-    a = gjk_state.contact_clipped_polygons[i_b, i_0, i_v0]
-    b = gjk_state.contact_clipped_polygons[i_b, i_0, i_v1]
-    c = gjk_state.contact_clipped_polygons[i_b, i_0, i_v2]
-    d = gjk_state.contact_clipped_polygons[i_b, i_0, i_v3]
-    e = (d - a).cross(b - d) + (c - b).cross(a - c)
+    Find a convex quadrilateral that approximates the given N-gon [i_poly], as the four polygon vertices forming
+    the maximum-area quadrilateral.
 
-    return 0.5 * e.norm()
+    Vertex [i_v1] sweeps the polygon once; on every gain from advancing [i_v4], vertices [i_v3] then [i_v2] are chased
+    forward while they keep improving the area, and the best quadrilateral seen anywhere in the sweep is returned.
+    """
+    i_v2, i_v3, i_v4 = 1, 2, 3
+    quad_best = gs.qd_ivec4(0, 1, 2, 3)
+    area = func_quadrilateral_area(i_wk, i_poly, 0, 1, 2, 3, gjk_state)
+
+    for i_v1 in range(n_verts):
+        is_improving = True
+        while is_improving:
+            area_next = func_quadrilateral_area(i_wk, i_poly, i_v1, i_v2, i_v3, (i_v4 + 1) % n_verts, gjk_state)
+            if area_next <= area:
+                is_improving = False
+            else:
+                area = area_next
+                i_v4 = (i_v4 + 1) % n_verts
+                quad_best = gs.qd_ivec4(i_v1, i_v2, i_v3, i_v4)
+                is_improving_v3 = True
+                while is_improving_v3:
+                    area_next = func_quadrilateral_area(i_wk, i_poly, i_v1, i_v2, (i_v3 + 1) % n_verts, i_v4, gjk_state)
+                    if area_next <= area:
+                        is_improving_v3 = False
+                    else:
+                        area = area_next
+                        i_v3 = (i_v3 + 1) % n_verts
+                        quad_best = gs.qd_ivec4(i_v1, i_v2, i_v3, i_v4)
+                is_improving_v2 = True
+                while is_improving_v2:
+                    area_next = func_quadrilateral_area(i_wk, i_poly, i_v1, (i_v2 + 1) % n_verts, i_v3, i_v4, gjk_state)
+                    if area_next <= area:
+                        is_improving_v2 = False
+                    else:
+                        area = area_next
+                        i_v2 = (i_v2 + 1) % n_verts
+                        quad_best = gs.qd_ivec4(i_v1, i_v2, i_v3, i_v4)
+        # Keep the running vertices distinct before the next sweep step.
+        if i_v2 == i_v1:
+            i_v2 = (i_v2 + 1) % n_verts
+            if i_v3 == i_v2:
+                i_v3 = (i_v3 + 1) % n_verts
+                if i_v4 == i_v3:
+                    i_v4 = (i_v4 + 1) % n_verts
+
+    return quad_best
+
+
+@qd.func
+def func_quadrilateral_area(i_wk: int, i_poly: int, i_v1: int, i_v2: int, i_v3: int, i_v4: int, gjk_state: GJKState):
+    """
+    Compute the area of the quadrilateral formed by vertices [i_v1, i_v2, i_v3, i_v4] of the clipped polygon [i_poly].
+    """
+    v1 = gjk_state.contact_clipped_polygons[i_poly, i_v1, i_wk]
+    v2 = gjk_state.contact_clipped_polygons[i_poly, i_v2, i_wk]
+    v3 = gjk_state.contact_clipped_polygons[i_poly, i_v3, i_wk]
+    v4 = gjk_state.contact_clipped_polygons[i_poly, i_v4, i_wk]
+    normal = (v4 - v1).cross(v2 - v4) + (v3 - v2).cross(v1 - v3)
+
+    return 0.5 * normal.norm()

@@ -1,157 +1,171 @@
 import numpy as np
 import pytest
 
-import genesis as gs
-from genesis.engine.bvh import LBVH, AABB
+import quadrants as qd
 
-from ..utils import assert_allclose
+import genesis as gs
+from genesis.engine.bvh import (
+    BoxQuery,
+    BVHLeaves,
+    BVHPackedTrees,
+    BVHQueryResults,
+    BVHTreeState,
+    build_packed_bvh,
+    func_bvh_query_leaves,
+    func_bvh_traverse,
+    get_bvh_data,
+    kernel_build_bvh,
+)
+from genesis.utils.misc import qd_to_numpy
+
+from ..utils.assertions import assert_equal
 
 
 @pytest.fixture(scope="function")
-def lbvh(n_aabbs, n_batches):
-    """Fixture for a LBVH tree"""
-    aabb = AABB(n_batches=n_batches, n_aabbs=n_aabbs)
-    aabbs_min = np.random.rand(n_batches, n_aabbs, 3).astype(gs.np_float) * 20.0
-    aabbs_max = aabbs_min + np.random.rand(n_batches, n_aabbs, 3).astype(gs.np_float)
-
-    aabb.aabbs.min.from_numpy(aabbs_min)
-    aabb.aabbs.max.from_numpy(aabbs_max)
-
-    lbvh = LBVH(aabb, max_n_query_result_per_aabb=32)
-    lbvh.build()
-
-    return lbvh
-
-
-@pytest.mark.required
-@pytest.mark.parametrize("n_aabbs, n_batches", [(500, 10), (5, 1), (1, 1), (1, 3)])
-def test_morton_code(lbvh):
-    morton_codes = lbvh.morton_codes.to_numpy()
-
-    # Check that the morton codes are sorted
-    for i_b in range(morton_codes.shape[0]):
-        for i in range(1, morton_codes.shape[1]):
-            assert morton_codes[i_b, i, 0] > morton_codes[i_b, i - 1, 0], (
-                f"Morton codes are not sorted: {morton_codes[i_b, i]} < {morton_codes[i_b, i - 1]}"
-            )
+def bvh(n_leaves, n_trees, boxes_layout):
+    bvh_state, bvh_config = get_bvh_data(n_trees, n_leaves)
+    leaves_min = np.random.rand(n_trees, n_leaves, 3).astype(gs.np_float) * 20.0
+    leaves_max = leaves_min + np.random.rand(n_trees, n_leaves, 3).astype(gs.np_float)
+    if boxes_layout == "flat":
+        leaves_min[..., 2] = 0.0
+        leaves_max[..., 2] = 1.0
+    elif boxes_layout == "identical":
+        leaves_min[:] = leaves_min[:, :1]
+        leaves_max[:] = leaves_max[:, :1]
+    bvh_state.leaves.aabbs_min.from_numpy(leaves_min)
+    bvh_state.leaves.aabbs_max.from_numpy(leaves_max)
+    kernel_build_bvh(bvh_state, bvh_config, eps=gs.EPS, node_fit=None)
+    return bvh_state, bvh_config
 
 
 @pytest.mark.required
-def test_expand_bits():
-    # expand_bits turns a 10-bit integer into a 30-bit one by inserting two zeros before each bit.
-    import quadrants as qd
+@pytest.mark.parametrize(
+    "n_leaves, n_trees, boxes_layout",
+    [
+        (1, 3, "random"),
+        (5, 1, "random"),
+        (64, 4, "random"),
+        (255, 2, "random"),
+        (16384, 2, "random"),
+        (30, 512, "random"),
+    ],
+)
+def test_build_tree(bvh):
+    bvh_state, bvh_config = bvh
+    n_trees, n_leaves = bvh_state.leaves.aabbs_min.shape
+    n_internal = n_leaves - 1
+    leaves_idx = qd_to_numpy(bvh_state.tree.leaves_idx)
+    left = qd_to_numpy(bvh_state.tree.nodes_left_idx)
+    right = qd_to_numpy(bvh_state.tree.nodes_right_idx)
+
+    # The leaf nodes hold a permutation of the leaves
+    for i_t in range(n_trees):
+        assert_equal(np.sort(leaves_idx[i_t]), np.arange(n_leaves))
+        assert (left[i_t, n_internal:] == -1).all() and (right[i_t, n_internal:] == -1).all()
+
+    # A leaf node holds the box of its leaf and an internal node the box of its children
+    leaves_min = qd_to_numpy(bvh_state.leaves.aabbs_min)
+    leaves_max = qd_to_numpy(bvh_state.leaves.aabbs_max)
+    nodes_min = qd_to_numpy(bvh_state.tree.nodes_min)
+    nodes_max = qd_to_numpy(bvh_state.tree.nodes_max)
+    for i_t in range(n_trees):
+        assert_equal(nodes_min[i_t, n_internal:], leaves_min[i_t, leaves_idx[i_t]])
+        assert_equal(nodes_max[i_t, n_internal:], leaves_max[i_t, leaves_idx[i_t]])
+        i_left, i_right = left[i_t, :n_internal], right[i_t, :n_internal]
+        assert_equal(nodes_min[i_t, :n_internal], np.minimum(nodes_min[i_t, i_left], nodes_min[i_t, i_right]))
+        assert_equal(nodes_max[i_t, :n_internal], np.maximum(nodes_max[i_t, i_left], nodes_max[i_t, i_right]))
+
+
+@pytest.mark.required
+@pytest.mark.parametrize(
+    "n_leaves, n_trees, boxes_layout",
+    [
+        (500, 10, "random"),
+        (5, 1, "random"),
+        (1, 1, "random"),
+        (1, 3, "random"),
+        (100, 40, "random"),
+        (200, 3, "flat"),
+        (200, 3, "identical"),
+    ],
+)
+def test_query(bvh):
+    bvh_state, bvh_config = bvh
+    n_trees, n_leaves = bvh_state.leaves.aabbs_min.shape
+    box_query = BoxQuery(BVHQueryResults(sizes=dict(query_results=n_trees * n_leaves * n_leaves, bvh_trees=n_trees)))
 
     @qd.kernel
-    def expand_bits(lbvh: qd.template(), x: qd.template(), expanded_x: qd.template()):
-        n_x = x.shape[0]
-        for i in range(n_x):
-            expanded_x[i] = lbvh.expand_bits(x[i])
+    def query_leaves(leaves: BVHLeaves, tree: BVHTreeState, visitor: qd.template()):
+        visitor.results.n_results[0] = 0
+        for i_t in range(visitor.results.trees_n_results.shape[0]):
+            visitor.results.trees_n_results[i_t] = 0
+        func_bvh_query_leaves(leaves, tree, visitor)
 
-    # random integer
-    x_np = np.random.randint(0, 1024, (10,), dtype=np.uint32)
-    x_qd = qd.field(qd.uint32, shape=x_np.shape)
-    x_qd.from_numpy(x_np)
-    expanded_x_qd = qd.field(qd.uint32, shape=x_np.shape)
-    # expand bits
-    n_aabbs = 10
-    n_batches = 1
-    aabb = AABB(n_aabbs=n_aabbs, n_batches=n_batches)
-    lbvh = LBVH(aabb)
-    expand_bits(lbvh, x_qd, expanded_x_qd)
-    expanded_x_np = expanded_x_qd.to_numpy()
-    for i in range(x_np.shape[0]):
-        str_x = f"{x_np[i]:010b}"
-        str_expanded_x = f"{expanded_x_np[i]:030b}"
-        # check that the expanded bits are correct
-        assert str_expanded_x == "".join(f"00{bit}" for bit in str_x), (
-            f"Expected {str_expanded_x}, got {''.join(f'00{bit}' for bit in str_x)}"
-        )
+    leaves_min = qd_to_numpy(bvh_state.leaves.aabbs_min)
+    leaves_max = qd_to_numpy(bvh_state.leaves.aabbs_max)
+    is_hit = (leaves_min[:, :, None] <= leaves_max[:, None]).all(axis=-1)
+    is_hit &= (leaves_max[:, :, None] >= leaves_min[:, None]).all(axis=-1)
 
+    # Every leaf queried against its own tree finds exactly the leaves its box meets, itself included
+    query_leaves(bvh_state.leaves, bvh_state.tree, box_query)
+    assert_equal(box_query.results.trees_n_results, is_hit.sum(axis=(1, 2)))
+    count = qd_to_numpy(box_query.results.n_results)[0]
+    triplets_idx = qd_to_numpy(box_query.results.triplets_idx)[:count]
+    is_found = np.zeros((n_trees, n_leaves, n_leaves), dtype=bool)
+    is_found[triplets_idx[:, 0], triplets_idx[:, 1], triplets_idx[:, 2]] = True
+    assert_equal(is_found, is_hit)
 
-@pytest.mark.required
-@pytest.mark.parametrize("n_aabbs, n_batches", [(500, 10), (5, 1), (1, 1), (1, 3)])
-@pytest.mark.parametrize("backend", [gs.cpu, gs.gpu])
-def test_build_tree(lbvh):
-    nodes = lbvh.nodes.to_numpy()
-    n_aabbs = lbvh.n_aabbs
-    n_batches = lbvh.n_batches
-
-    # Check parent-child relationships
-    for j in range(n_batches):
-        for i in range(n_aabbs * 2 - 1):
-            parent = nodes["parent"][j, i]
-            left = nodes["left"][j, i]
-            right = nodes["right"][j, i]
-
-            # Check that the parent is correct
-            if i == 0:  # root node has no parent
-                assert parent == -1
-
-            else:
-                assert nodes["left"][j, parent] == i or nodes["right"][j, parent] == i, (
-                    f"Node {i} in batch {j} has incorrect parent: {parent}"
-                )
-
-            # Check that left and right children are correct
-            if left != -1:
-                assert nodes["parent"][j, left] == i, (
-                    f"Left child {left} of node {i} in batch {j} has incorrect parent: {nodes['parent'][j, left]}, expected {i}"
-                )
-            if right != -1:
-                assert nodes["parent"][j, right] == i, (
-                    f"Right child {right} of node {i} in batch {j} has incorrect parent: {nodes['parent'][j, right]}, expected {i}"
-                )
-
-            if left != -1 and right != -1:
-                # Check that the AABBs of the children are within the AABB of the parent
-                parent_min = nodes["bound"]["min"][j, i]
-                parent_max = nodes["bound"]["max"][j, i]
-                left_min = nodes["bound"]["min"][j, left]
-                left_max = nodes["bound"]["max"][j, left]
-                right_min = nodes["bound"]["min"][j, right]
-                right_max = nodes["bound"]["max"][j, right]
-
-                parent_min_expected = np.minimum(left_min, right_min)
-                parent_max_expected = np.maximum(left_max, right_max)
-                assert_allclose(parent_min, parent_min_expected, atol=1e-6, rtol=1e-5)
-                assert_allclose(parent_max, parent_max_expected, atol=1e-6, rtol=1e-5)
-
-
-@pytest.mark.required
-@pytest.mark.parametrize("n_aabbs, n_batches", [(500, 10), (5, 1), (1, 1), (1, 3)])
-@pytest.mark.parametrize("backend", [gs.cpu, gs.gpu])
-def test_query(lbvh):
-    import quadrants as qd
+    # Trees of unequal leaf counts packed in one set, over the first leaves of each tree, each of these leaves queried
+    # against the packed tree of its own tree, find the same leaves among them
+    trees_n_leaves = np.array([max(n_leaves - i_t, 1) for i_t in range(n_trees)], dtype=gs.np_int)
+    trees_leaf_start = np.cumsum(trees_n_leaves) - trees_n_leaves
+    trees = build_packed_bvh(
+        [leaves_min[i_t, :n] for i_t, n in enumerate(trees_n_leaves)],
+        [leaves_max[i_t, :n] for i_t, n in enumerate(trees_n_leaves)],
+    )
 
     @qd.kernel
-    def query_kernel(lbvh: qd.template(), aabbs: qd.template()):
-        lbvh.query(aabbs)
+    def query_packed_leaves(
+        trees_n_leaves: qd.types.ndarray(),
+        trees_leaf_start: qd.types.ndarray(),
+        leaves: BVHLeaves,
+        trees: BVHPackedTrees,
+        visitor: qd.template(),
+    ):
+        visitor.results.n_results[0] = 0
+        for i_t in range(visitor.results.trees_n_results.shape[0]):
+            visitor.results.trees_n_results[i_t] = 0
+        for i_t, i_q in qd.ndrange(leaves.aabbs_min.shape[0], leaves.aabbs_min.shape[1]):
+            if i_q < trees_n_leaves[i_t]:
+                i_root = trees.trees_root_idx[i_t]
+                leaf_offset = trees.trees_leaf_offset[i_t]
+                func_bvh_traverse(
+                    i_t,
+                    i_q,
+                    i_root,
+                    leaf_offset,
+                    leaf_base=-trees_leaf_start[i_t],
+                    query=visitor.Query(aabb_min=leaves.aabbs_min[i_t, i_q], aabb_max=leaves.aabbs_max[i_t, i_q]),
+                    bound=0.0,
+                    tree=trees.tree,
+                    visitor=visitor,
+                )
 
-    aabbs = lbvh.aabbs
+    is_packed = np.arange(n_leaves) < trees_n_leaves[:, None]
+    is_hit_packed = is_hit & is_packed[:, :, None] & is_packed[:, None]
+    query_packed_leaves(trees_n_leaves, trees_leaf_start, bvh_state.leaves, trees, box_query)
+    assert_equal(box_query.results.trees_n_results, is_hit_packed.sum(axis=(1, 2)))
+    count = qd_to_numpy(box_query.results.n_results)[0]
+    triplets_idx = qd_to_numpy(box_query.results.triplets_idx)[:count]
+    is_found[:] = False
+    is_found[triplets_idx[:, 0], triplets_idx[:, 1], triplets_idx[:, 2]] = True
+    assert_equal(is_found, is_hit_packed)
 
-    # Query the tree
-    query_kernel(lbvh, aabbs)
-
-    query_result_count = lbvh.query_result_count.to_numpy()
-    if query_result_count > lbvh.max_query_results:
-        raise ValueError(f"Query result count {query_result_count} exceeds max_query_results {lbvh.max_query_results}")
-    query_result = lbvh.query_result.to_numpy()
-
-    n_aabbs = lbvh.n_aabbs
-    n_batches = lbvh.n_batches
-
-    # Check that the query results are correct
-    intersect = np.zeros((n_batches, n_aabbs, n_aabbs), dtype=bool)
-    for j in range(query_result_count):
-        i_b, i_a, j_a = query_result[j]
-        intersect[i_b, i_a, j_a] = True
-
-    for i_b in range(n_batches):
-        for i_a in range(n_aabbs):
-            for j_a in range(n_aabbs):
-                if i_a == j_a:
-                    assert intersect[i_b, i_a, j_a] == True, f"AABB {i_a} should intersect with itself"
-                else:
-                    assert intersect[i_b, i_a, j_a] == intersect[i_b, j_a, i_a], (
-                        f"AABBs {i_a} and {j_a} should have the same intersection result"
-                    )
+    # A result list holding one pair per tree keeps the first pair of every tree, a genuine one, and reports the
+    # overflow of each tree with more.
+    short_box_query = BoxQuery(BVHQueryResults(sizes=dict(query_results=n_trees, bvh_trees=n_trees)))
+    query_leaves(bvh_state.leaves, bvh_state.tree, short_box_query)
+    assert_equal(short_box_query.results.trees_n_results, is_hit.sum(axis=(1, 2)))
+    triplets_idx = qd_to_numpy(short_box_query.results.triplets_idx)
+    assert_equal(np.sort(triplets_idx[:, 0]), np.arange(n_trees))
+    assert is_hit[triplets_idx[:, 0], triplets_idx[:, 1], triplets_idx[:, 2]].all()

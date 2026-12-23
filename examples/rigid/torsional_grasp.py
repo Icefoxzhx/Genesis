@@ -46,26 +46,23 @@ def checkered_ball_mjcf():
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("-v", "--vis", action="store_true", default=False)
+    parser.add_argument("-v", "--vis", action="store_true", help="Show visualization GUI")
     args = parser.parse_args()
 
-    ########################## init ##########################
-    gs.init(backend=gs.gpu)
+    gs.init(backend=gs.cpu)
 
-    ########################## create a scene ##########################
     scene = gs.Scene(
-        viewer_options=gs.options.ViewerOptions(
-            camera_pos=(0.9, -0.9, 0.6),
-            camera_lookat=(0.0, 0.0, 0.3),
-        ),
         rigid_options=gs.options.RigidOptions(
             friction_cone=gs.friction_cone.elliptic,
             enable_torsional_friction=True,
         ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(0.9, -0.9, 0.6),
+            camera_lookat=(0.0, 0.0, 0.3),
+        ),
         show_viewer=args.vis,
     )
 
-    ########################## entities ##########################
     # Two fixed plates pinch the ball with a slight interpenetration that supplies the grip normal force.
     for i_side in range(2):
         scene.add_entity(
@@ -88,7 +85,6 @@ def main():
         ),
     )
 
-    ########################## build ##########################
     scene.build()
 
     # Let the pinch settle, then spin the ball about the pinch axis.

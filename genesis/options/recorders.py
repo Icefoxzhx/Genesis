@@ -1,4 +1,4 @@
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import av
 from pydantic import BeforeValidator, Field, StrictBool
@@ -48,13 +48,9 @@ class BaseFileWriterOptions(RecorderOptions):
     ----------
     filename: str
         The path of the output file.
-    save_on_reset: bool, optional
-        Whether to save the data on reset. Defaults to False.
-        If True, a counter will be added to the filename and incremented on each reset.
     """
 
     filename: PathType
-    save_on_reset: StrictBool = False
 
 
 class VideoFile(BaseFileWriterOptions):
@@ -80,9 +76,6 @@ class VideoFile(BaseFileWriterOptions):
         Defaults to 1.0.
     codec_options: dict[str, str]
         Additional low-level codec options that will be pass to ffmpeg. Empty by default.
-    save_on_reset: bool, optional
-        Whether to save the data on reset. If True, a counter will be added to the filename and incremented on each
-        reset. Defaults to False.
     """
 
     filename: PathType = Field(pattern=r"(?i).*\.mp4$")
@@ -115,9 +108,6 @@ class CSVFile(BaseFileWriterOptions):
         after flattening the values.
     save_every_write: bool, optional
         Whether to flush the data to disk as soon as new data is recieved. Defaults to False.
-    save_on_reset: bool, optional
-        Whether to save the data on scene reset. Defaults to False.
-        If True, a counter will be added to the filename and incremented on each reset.
     """
 
     filename: PathType = Field(pattern=r"(?i).*\.csv$")
@@ -135,12 +125,52 @@ class NPZFile(BaseFileWriterOptions):
     ----------
     filename : str
         The name of the .npz file to save the data.
-    save_on_reset: bool, optional
-        Whether to save the data on reset. Defaults to False.
-        If True, a counter will be added to the filename and incremented on each reset.
     """
 
     filename: PathType = Field(pattern=r"(?i).*\.npz$")
+
+
+class TrajectoryFile(BaseFileWriterOptions):
+    """
+    Record the scene state at every sampled step into a '.gstraj' file, which 'Scene.load_trajectory' opens to seek and
+    replay. Recording starts with the build and stops with 'Scene.stop_recording'.
+
+    The file contains the scene as 'Scene.export' writes it, then one frame per sampled step, the last being the state
+    the recording stopped at. Every frame is kept: the recorder runs on the stepping thread and compresses and writes
+    each completed chunk on a thread of its own while the simulation steps on. A chunk waits for the write of the
+    previous one, so recording slows the simulation only when the disk cannot keep up, and a crash keeps every completed
+    chunk.
+
+    The first frame also stores the model parameters of the scene (masses, friction coefficients, the weld and screw
+    constraints added at runtime...), and so does the first frame following any change of them. While runtime
+    constraints are in use, resetting an environment counts as such a change, since it removes those of the
+    environments it resets (see 'RigidSolver.add_weld_constraint').
+
+    Exact mode replays bit-for-bit, and the simulation resumes from any frame exactly as it ran, but recording slows the
+    simulation down significantly for large batch sizes. Minimal mode stores only the bare minimum state, which makes
+    its frames far smaller: everything else is recovered by running a full simulation step, and may differ at the last
+    bits, except the contacts of hibernated links, which are taken from the scene as it stood before the seek. A replay
+    that plays the frames in order from the first one in a freshly loaded scene is unaffected.
+
+    Parameters
+    ----------
+    filename : str
+        The '.gstraj' file to write.
+    mode : str, optional
+        What each frame records: 'exact' or 'minimal'. If None, exact if its frame stays within 4 MiB, minimal
+        otherwise. Defaults to None.
+    chunk_size : int, optional
+        Frames per chunk. Larger chunks compress better and seek slower, and a crash loses at most one. Defaults to 64.
+    max_size : int, optional
+        Bytes the file may grow to. A record that would pass it is dropped, the file is closed as a valid log, and the
+        next step raises, so a run left recording fills the disk by at most this much. Raise it for a long run whose
+        size is planned. If None, the file grows with the run. Defaults to 2 GiB.
+    """
+
+    filename: PathType = Field(pattern=r"(?i).*\.gstraj$")
+    mode: Literal["exact", "minimal"] | None = None
+    chunk_size: PositiveInt = 64
+    max_size: PositiveInt | None = 2**31
 
 
 class BasePlotterOptions(RecorderOptions):
@@ -182,6 +212,8 @@ class LinePlotterMixinOptions(Options):
         Label for the horizontal axis.
     y_label: str, optional
         Label for the vertical axis.
+    y_log_scale: bool | tuple[str, ...]
+        Whether the vertical axis of every subplot is logarithmic, or the keys of the subplots whose axis is.
     history_length: int
         The maximum number of previous data to store.
     """
@@ -194,6 +226,9 @@ class LinePlotterMixinOptions(Options):
     ] = None
     x_label: str = ""
     y_label: str = ""
+    y_log_scale: Annotated[
+        bool | tuple[str, ...], BeforeValidator(lambda v: v if isinstance(v, bool) else tuple(v))
+    ] = False
     history_length: PositiveInt = 100
 
 
@@ -222,6 +257,8 @@ class PyQtLinePlot(BasePlotterOptions, LinePlotterMixinOptions):
         Label for the horizontal axis.
     y_label: str, optional
         Label for the vertical axis.
+    y_log_scale: bool | tuple[str, ...]
+        Whether the vertical axis of every subplot is logarithmic, or the keys of the subplots whose axis is.
     history_length: int
         The maximum number of previous data to store.
     """
@@ -254,6 +291,8 @@ class MPLLinePlot(BasePlotterOptions, LinePlotterMixinOptions):
         Label for the horizontal axis.
     y_label: str, optional
         Label for the vertical axis.
+    y_log_scale: bool | tuple[str, ...]
+        Whether the vertical axis of every subplot is logarithmic, or the keys of the subplots whose axis is.
     history_length: int
         The maximum number of previous data to store.
     """

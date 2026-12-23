@@ -1,4 +1,3 @@
-import mujoco
 import numpy as np
 import pytest
 import torch
@@ -6,90 +5,8 @@ import torch
 import genesis as gs
 from genesis.utils.misc import qd_to_torch, tensor_to_array
 
-from ..utils import (
-    assert_allclose,
-    assert_equal,
-    check_mujoco_data_consistency,
-    check_mujoco_model_consistency,
-    get_hf_dataset,
-    init_simulators,
-)
-
-
-@pytest.mark.required
-@pytest.mark.parametrize("model_name", ["general_actuator"])
-@pytest.mark.parametrize("gs_solver", [gs.constraint_solver.CG])
-@pytest.mark.parametrize("gs_integrator", [gs.integrator.Euler])
-@pytest.mark.parametrize("backend", [gs.cpu])
-def test_general_actuator(gs_sim, mj_sim, tol):
-    (entity,) = gs_sim.entities
-
-    # get_dofs_kp raises for all DOFs (joint 1 is non-PD-reducible from parser)
-    with pytest.raises(gs.GenesisException):
-        entity.get_dofs_kp()
-
-    # but succeeds for the PD joint (joint 0)
-    entity.get_dofs_kp(dofs_idx_local=[0])
-
-    # Set different control modes per DOF via public API
-    entity.control_dofs_force(0.0, dofs_idx_local=[0])
-    entity.control_dofs_velocity(0.0, dofs_idx_local=[1])
-    entity.control_dofs_position(0.0, dofs_idx_local=[2])
-    ctrl_mode = gs_sim.rigid_solver.dyn_state.dofs.ctrl_mode.to_numpy()[:, 0]
-    assert ctrl_mode[entity.dof_start + 0] == gs.CTRL_MODE.FORCE
-    assert ctrl_mode[entity.dof_start + 1] == gs.CTRL_MODE.VELOCITY
-    assert ctrl_mode[entity.dof_start + 2] == gs.CTRL_MODE.POSITION
-
-    # control_dofs_position overrides all to POSITION
-    entity.control_dofs_position([0.0, 0.0, 0.0])
-    ctrl_mode = gs_sim.rigid_solver.dyn_state.dofs.ctrl_mode.to_numpy()[:, 0]
-    assert (ctrl_mode[entity.dof_start : entity.dof_start + 3] == gs.CTRL_MODE.POSITION).all()
-
-    # Disable constraints, keep actuation enabled
-    mj_sim.model.opt.disableflags |= mujoco.mjtDisableBit.mjDSBL_CONSTRAINT
-    gs_sim.rigid_solver._enable_collision = False
-    gs_sim.rigid_solver._enable_joint_limit = False
-    gs_sim.rigid_solver._disable_constraint = True
-    gs_sim.rigid_solver.collider.clear()
-    gs_sim.rigid_solver.constraint_solver.clear()
-
-    # Compare all dynamic quantities against MuJoCo with both PD and general actuators active.
-    check_mujoco_model_consistency(gs_sim, mj_sim, tol=tol)
-    init_simulators(gs_sim, mj_sim, qpos=np.array([0.2, 0.1, 0.0]), qvel=np.array([0.1, -0.1, 0.0]))
-
-    mj_sim.data.ctrl[:] = [0.5, 0.3, 1.0]
-    entity.control_dofs_position([0.5, 0.3, 0.0])
-    entity.control_dofs_force(5.0, dofs_idx_local=[2])  # motor: gear(5) * gainprm(1) * ctrl(1) = 5
-
-    # Pre-step so that Genesis computes qf_applied (needed for data consistency checks)
-    mj_sim.data.qpos[:] = gs_sim.rigid_solver.qpos.to_numpy()[:, 0]
-    mj_sim.data.qvel[:] = gs_sim.rigid_solver.dyn_state.dofs.vel.to_numpy()[:, 0]
-    mujoco.mj_step(mj_sim.model, mj_sim.data)
-    gs_sim.scene.step()
-
-    for _ in range(99):
-        check_mujoco_data_consistency(gs_sim, mj_sim, tol=tol, ignore_constraints=True)
-
-        mj_sim.data.qpos[:] = gs_sim.rigid_solver.qpos.to_numpy()[:, 0]
-        mj_sim.data.qvel[:] = gs_sim.rigid_solver.dyn_state.dofs.vel.to_numpy()[:, 0]
-        mujoco.mj_step(mj_sim.model, mj_sim.data)
-        gs_sim.scene.step()
-
-    # Validate setter/getter round-trips for actuator parameters
-    entity.set_dofs_act_gain([200.0], dofs_idx_local=[1])
-    assert_allclose(entity.get_dofs_act_gain()[1], 200.0, tol=1e-6)
-    entity.set_dofs_act_bias([0.5], [-100.0], [-5.0], dofs_idx_local=[1])
-    b0, b1, b2 = entity.get_dofs_act_bias()
-    assert_allclose(b0[1], 0.5, tol=1e-6)
-    assert_allclose(b1[1], -100.0, tol=1e-6)
-    assert_allclose(b2[1], -5.0, tol=1e-6)
-
-    # set_dofs_kp restores PD on joint 1: act_gain=kp, act_bias[0]=0, act_bias[1]=-kp
-    entity.set_dofs_kp([50.0], dofs_idx_local=[1])
-    assert_allclose(entity.get_dofs_kp(dofs_idx_local=[0, 1]), [100.0, 50.0], tol=1e-6)
-    b0, b1, _ = entity.get_dofs_act_bias()
-    assert_allclose(b0[1], 0.0, tol=1e-6)
-    assert_allclose(b1[1], -50.0, tol=1e-6)
+from ..utils.assertions import assert_allclose, assert_equal
+from ..utils.assets import get_hf_dataset
 
 
 @pytest.mark.required
@@ -100,10 +17,10 @@ def test_position_control(show_viewer):
             substeps=1,  # This is essential to be able to emulate native PD control
         ),
         rigid_options=gs.options.RigidOptions(
-            batch_links_info=True,
-            batch_dofs_info=True,
             disable_constraint=True,
             integrator=gs.integrator.approximate_implicitfast,
+            batch_links_info=True,
+            batch_dofs_info=True,
         ),
         show_viewer=show_viewer,
         show_FPS=False,
@@ -157,9 +74,9 @@ def test_position_control(show_viewer):
     # in the particular case where `approximate_implicitfast` integrator is used.
     # Note that the low-level internal API is used because invweights must NOT be updated, otherwise
     # the test cannot pass. This is unecessary and not recommended for practical applications.
-    # robot.set_dofs_armature(robot.get_dofs_armature(envs_idx=1) + MOTORS_KD * scene.sim._substep_dt, envs_idx=1)
+    # robot.set_dofs_armature(robot.get_dofs_armature(envs_idx=1) + MOTORS_KD * scene.sim.substep_dt, envs_idx=1)
     dofs_armature = scene.rigid_solver.dyn_info.dofs.armature.to_numpy()
-    dofs_armature[:, 1] += tensor_to_array(MOTORS_KD * scene.sim._substep_dt)
+    dofs_armature[:, 1] += tensor_to_array(MOTORS_KD * scene.sim.substep_dt)
     scene.rigid_solver.dyn_info.dofs.armature.from_numpy(dofs_armature)
 
     force_range = qd_to_torch(scene.rigid_solver.dyn_info.dofs.force_range)
@@ -170,10 +87,9 @@ def test_position_control(show_viewer):
         dofs_torque.clamp_(force_range[:, 1, 0], force_range[:, 1, 1])
         robot.control_dofs_force(dofs_torque, envs_idx=1)
         scene.step()
-        qf_applied = scene.rigid_solver.dyn_state.dofs.qf_applied.to_numpy().T
-        # dofs_torque = robot.get_dofs_control_force()
-        assert_allclose(qf_applied[1], dofs_torque, tol=1e-6)
-        assert_allclose(qf_applied[0], qf_applied[1], tol=1e-6)
+        control_force = robot.get_dofs_control_force()
+        assert_allclose(control_force[1], dofs_torque, tol=1e-6)
+        assert_allclose(control_force[0], control_force[1], tol=1e-6)
 
     A = 0.1
     f = 1.0
@@ -184,10 +100,11 @@ def test_position_control(show_viewer):
     force_range[:, 1, 1] = float("+inf")
     scene.rigid_solver.dyn_info.dofs.force_range.from_numpy(tensor_to_array(force_range))
     for i in range(1000):
-        t = scene.t * scene.dt
-        pos_target = A * np.sin(2 * np.pi * f * t)
-        vel_target = A * 2 * np.pi * f * np.cos(2 * np.pi * f * t)
-        robot.control_dofs_position_velocity(torch.full((9,), pos_target), torch.full((9,), vel_target), envs_idx=1)
+        # The clock of the environment being tracked, which is the one the targets are sent to.
+        t = scene.get_time(envs_idx=1)
+        pos_target = A * torch.sin(2 * np.pi * f * t)
+        vel_target = A * 2 * np.pi * f * torch.cos(2 * np.pi * f * t)
+        robot.control_dofs_position_velocity(pos_target, vel_target, envs_idx=1)
         scene.step()
         assert_allclose(pos_target, robot.get_dofs_position(envs_idx=1), tol=1e-2)
 
@@ -206,72 +123,135 @@ def test_reset_control(robot_path, tol):
         show_viewer=False,
         show_FPS=False,
     )
-    robot = scene.add_entity(gs.morphs.MJCF(file=robot_path))
+    robot = scene.add_entity(
+        gs.morphs.MJCF(
+            file=robot_path,
+        )
+    )
     scene.build()
     qpos = np.random.rand(robot.n_dofs)
     robot.set_dofs_position(qpos)
     robot.control_dofs_position(torch.zeros((robot.n_dofs,), dtype=gs.tc_float, device=gs.device))
+    scene.step()
     old_control_force = robot.get_dofs_control_force()
     scene.reset()
+    scene.step()
     new_control_force = robot.get_dofs_control_force()
     assert old_control_force.abs().max() > gs.EPS
     assert_allclose(new_control_force, 0, tol=gs.EPS)
 
 
 @pytest.mark.required
-def test_drone_propellers_force_substep_consistency(show_viewer, tol):
+@pytest.mark.parametrize("n_envs, substeps", [(0, 5), (2, 1)])
+def test_drone_propellers_force_application(n_envs, substeps, show_viewer, tol):
     BASE_RPM = 15000
+    RPM_DELTA = 0.01
+    SUBSTEP_DT = 0.004
+    TOTAL_SUBSTEPS = 10
+    GRAVITY = -9.81
+    CF2X_ARMS = np.array(
+        (
+            (0.028, -0.028, 0.0),
+            (-0.028, -0.028, 0.0),
+            (-0.028, 0.028, 0.0),
+            (0.028, 0.028, 0.0),
+        )
+    )
+    n_steps = TOTAL_SUBSTEPS // substeps
 
-    scene_ref = gs.Scene(
+    scene = gs.Scene(
         sim_options=gs.options.SimOptions(
-            dt=0.004,
-            substeps=1,
+            dt=SUBSTEP_DT * substeps,
+            substeps=substeps,
+            gravity=(0.0, 0.0, GRAVITY),
+        ),
+        # The closed-form recurrence below is Euler-exact.
+        rigid_options=gs.options.RigidOptions(
+            integrator=gs.integrator.Euler,
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(2.0, 0.0, 1.6),
+            camera_lookat=(0.0, 0.0, 1.0),
         ),
         show_viewer=show_viewer,
     )
-    drone_ref = scene_ref.add_entity(
-        morph=gs.morphs.Drone(
+    drone = scene.add_entity(
+        gs.morphs.Drone(
             file="urdf/drones/cf2x.urdf",
-            pos=(0, 0, 1),
+            pos=(0.0, 0.0, 1.0),
         ),
     )
-    scene_ref.build(n_envs=2)
+    scene.build(n_envs=n_envs)
 
-    # This not only tests setter, but also proper reset (tracking and clearing applied external force)
-    drone_ref.set_propellers_rpm(BASE_RPM)
+    # The rotor arms are authored as the propeller links' inertial origins, which alignment must leave in place.
+    propellers_idx_local = [drone.get_link(name).idx_local for name in drone.morph.propellers_link_name]
+    propellers_pos = drone.get_links_pos(links_idx_local=propellers_idx_local, ref=gs.link_ref_frame.link_COM)
+    assert_allclose(propellers_pos - drone.get_pos()[..., None, :], CF2X_ARMS, tol=tol)
+
+    # Reset clears the tracked external force and accepts each supported RPM input shape.
+    drone.set_propellers_rpm(BASE_RPM)
     with np.testing.assert_raises(gs.GenesisException):
-        drone_ref.set_propellers_rpm(BASE_RPM)
-    scene_ref.reset()
-    drone_ref.set_propellers_rpm((BASE_RPM,) * 4)
-    scene_ref.reset()
-    drone_ref.set_propellers_rpm(torch.full((scene_ref.n_envs, 4), fill_value=BASE_RPM))
-    scene_ref.reset()
+        drone.set_propellers_rpm(BASE_RPM)
+    scene.reset()
+    drone.set_propellers_rpm((BASE_RPM,) * 4)
+    scene.reset()
+    rpm_shape = (n_envs, 4) if n_envs else (4,)
+    drone.set_propellers_rpm(torch.full(rpm_shape, fill_value=BASE_RPM))
+    scene.reset()
 
-    for _ in range(500):
-        drone_ref.set_propellers_rpm(BASE_RPM)
-        scene_ref.step()
+    # Thrust held over several steps: the propeller forces set once per step act on every substep and are cleared
+    # before the next step, so the vertical response follows the implicit-damping Euler recurrence exactly, with
+    # the semi-implicit position update integrating each new velocity. The recurrence depends only on the total
+    # number of substeps, which the sweep pins across different outer step counts.
+    pos_z = drone.get_dofs_position(dofs_idx_local=2)[..., 0]
+    for _ in range(n_steps):
+        drone.set_propellers_rpm(BASE_RPM)
+        scene.step()
+    thrust = drone.n_propellers * drone.KF * BASE_RPM**2
+    weight = drone.get_mass() * GRAVITY
+    mass = drone.get_mass_mat()[..., 2, 2]
+    damping = drone.get_dofs_damping(dofs_idx_local=2)[..., 0]
+    vel_z = 0.0
+    for _ in range(TOTAL_SUBSTEPS):
+        vel_z = (mass * vel_z + SUBSTEP_DT * (thrust + weight)) / (mass + damping * SUBSTEP_DT)
+        pos_z = pos_z + SUBSTEP_DT * vel_z
+    assert_allclose(drone.get_dofs_position(dofs_idx_local=2)[..., 0], pos_z, tol=tol)
+    assert_allclose(drone.get_dofs_velocity(dofs_idx_local=2)[..., 0], vel_z, tol=tol)
+    assert_allclose(drone.get_dofs_velocity(dofs_idx_local=[3, 4, 5]), 0.0, tol=tol)
+    scene.reset()
 
-    scene_test = gs.Scene(
-        sim_options=gs.options.SimOptions(
-            dt=0.02,
-            substeps=5,
-        ),
-        show_viewer=show_viewer,
-    )
-    drone_test = scene_test.add_entity(
-        morph=gs.morphs.Drone(
-            file="urdf/drones/cf2x.urdf",
-            pos=(0, 0, 1.0),
-        ),
-    )
-    scene_test.build()
-    for _ in range(100):
-        drone_test.set_propellers_rpm(BASE_RPM)
-        scene_test.step()
+    # One differential-thrust step isolates the rotor-arm moment and cancels pitch and yaw torque.
+    roll_rpm = tuple(BASE_RPM * scale for scale in (1 + RPM_DELTA, 1 + RPM_DELTA, 1 - RPM_DELTA, 1 - RPM_DELTA))
+    drone.set_propellers_rpm(roll_rpm)
+    scene.step()
+    thrust = drone.KF * np.square(roll_rpm)
+    roll_torque = np.cross(CF2X_ARMS, np.outer(thrust, (0.0, 0.0, 1.0))).sum(axis=0)[0]
+    inertia = drone.get_mass_mat()[..., 3, 3]
+    damping = drone.get_dofs_damping(dofs_idx_local=3)[..., 0]
+    roll_rate = 0.0
+    for _ in range(substeps):
+        roll_rate = (inertia * roll_rate + SUBSTEP_DT * roll_torque) / (inertia + damping * SUBSTEP_DT)
+    assert_allclose(drone.get_dofs_velocity(dofs_idx_local=3)[..., 0], roll_rate, tol=tol)
+    assert_allclose(drone.get_dofs_velocity(dofs_idx_local=[4, 5]), 0.0, tol=tol)
 
-    pos_ref = drone_ref.get_dofs_position()
-    pos_test = drone_test.get_dofs_position()
-    assert_allclose(pos_ref, pos_test, tol=tol)
+    # The propellers drawn twice without a step in between turn by the angle of that step alone
+    propellers_vgeom_idx = [drone.get_link(name).vgeoms[0].idx for name in drone.morph.propellers_link_name]
+    propellers_quat = scene.rigid_solver.get_vgeoms_quat(propellers_vgeom_idx)
+    drone.set_qpos(drone.get_qpos())
+    assert_allclose(scene.rigid_solver.get_vgeoms_quat(propellers_vgeom_idx), propellers_quat, tol=gs.EPS)
+
+    # Thrust follows the propellers of a drone just turned by a setter: a quarter turn about x sends it along -y
+    scene.reset()
+    drone.set_quat((np.cos(np.pi / 4), np.sin(np.pi / 4), 0.0, 0.0))
+    drone.set_propellers_rpm(BASE_RPM)
+    scene.step()
+    thrust = drone.n_propellers * drone.KF * BASE_RPM**2
+    mass = drone.get_mass_mat()[..., 1, 1]
+    damping = drone.get_dofs_damping(dofs_idx_local=1)[..., 0]
+    vel_y = 0.0
+    for _ in range(substeps):
+        vel_y = (mass * vel_y - SUBSTEP_DT * thrust) / (mass + damping * SUBSTEP_DT)
+    assert_allclose(drone.get_dofs_velocity(dofs_idx_local=1)[..., 0], vel_y, tol=tol)
 
 
 @pytest.mark.required
@@ -280,6 +260,9 @@ def test_drone_advanced(show_viewer):
     scene = gs.Scene(
         sim_options=gs.options.SimOptions(
             dt=0.005,
+        ),
+        vis_options=gs.options.VisOptions(
+            debug=True,
         ),
         viewer_options=gs.options.ViewerOptions(
             camera_pos=(2.5, 0.0, 1.5),
@@ -295,10 +278,9 @@ def test_drone_advanced(show_viewer):
         drone = scene.add_entity(
             morph=gs.morphs.Drone(
                 file=f"{asset_path}/drone_sus/drone_sus.urdf",
-                merge_fixed_links=merge_fixed_links,
                 pos=(0.0, offset, 1.5),
+                merge_fixed_links=merge_fixed_links,
             ),
-            vis_mode="collision",
             visualize_contact=True,
         )
         drones.append(drone)
@@ -319,7 +301,7 @@ def test_drone_advanced(show_viewer):
             drone.set_propellers_rpm(50000.0)
         scene.step()
         if i > 350:
-            assert scene.rigid_solver.collider._collider_state.n_contacts.to_numpy()[0] == 2
+            assert scene.rigid_solver.collider.collider_state.n_contacts.to_numpy()[0] == 2
             assert_allclose(scene.rigid_solver.get_dofs_velocity(), 0, tol=2e-3)
 
     # Push the drones symmetrically and wait for them to collide
@@ -329,7 +311,7 @@ def test_drone_advanced(show_viewer):
         for drone in drones:
             drone.set_propellers_rpm(50000.0)
         scene.step()
-        if scene.rigid_solver.collider._collider_state.n_contacts.to_numpy()[0] > 2:
+        if scene.rigid_solver.collider.collider_state.n_contacts.to_numpy()[0] > 2:
             break
     else:
         raise AssertionError

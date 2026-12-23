@@ -1,14 +1,15 @@
 import math
+from importlib.util import find_spec
 from itertools import permutations
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import pytest
 
-try:
-    import uipc
-except ImportError:
-    pytest.skip("IPC Coupler is not supported because 'uipc' module is not available.", allow_module_level=True)
+from ..conftest import SKIP_NO_IPC, TOL_SINGLE
+
+if find_spec("uipc") is None:
+    pytest.skip(SKIP_NO_IPC, allow_module_level=True)
 
 from uipc import builtin
 
@@ -16,8 +17,8 @@ import genesis as gs
 import genesis.utils.geom as gu
 from genesis.utils.misc import tensor_to_array, geometric_mean, harmonic_mean
 
-from ..conftest import TOL_SINGLE
-from ..utils import assert_allclose, get_hf_dataset
+from ..utils.assertions import assert_allclose
+from ..utils.assets import get_hf_dataset
 from .utils import (
     find_ipc_geometries,
     get_ipc_merged_geometry,
@@ -30,18 +31,26 @@ if TYPE_CHECKING:
 
 
 @pytest.mark.required
-@pytest.mark.parametrize("n_envs", [0, 2])
-def test_objects_freefall(n_envs, show_viewer):
+@pytest.mark.parametrize("n_envs, n_substeps", [(0, 1), (2, 1), (0, 2), (2, 2)])
+def test_objects_freefall(n_envs, n_substeps, show_viewer):
     from genesis.engine.entities import FEMEntity
 
+    # The interval one advance of the IPC world covers, asked for as the dt the solvers integrate at, so that a step
+    # holding several substeps must reach the coupler as the substep rate to integrate the same free fall.
     DT = 0.002
     GRAVITY = np.array([0.0, 0.0, -9.8], dtype=gs.np_float)
-    NUM_STEPS = 30
+    NUM_SUBSTEPS = 30
 
     scene = gs.Scene(
         sim_options=gs.options.SimOptions(
-            dt=DT,
+            dt=DT * n_substeps,
             gravity=GRAVITY,
+        ),
+        rigid_options=gs.options.RigidOptions(
+            dt=DT,
+        ),
+        fem_options=gs.options.FEMOptions(
+            dt=DT,
         ),
         coupler_options=gs.options.IPCCouplerOptions(
             contact_d_hat=0.01,
@@ -107,6 +116,7 @@ def test_objects_freefall(n_envs, show_viewer):
 
     scene.build(n_envs=n_envs)
     assert scene.sim is not None
+    assert scene.sim.substeps == n_substeps
     coupler = cast("IPCCoupler", scene.sim.coupler)
 
     envs_idx = range(max(scene.n_envs, 1))
@@ -116,9 +126,9 @@ def test_objects_freefall(n_envs, show_viewer):
     assert box.base_link in coupler._abd_slots_by_link
 
     # Verify that geometries are present in IPC for each environment
-    cloth_entity_idx = scene.sim.fem_solver.entities.index(cloth)
-    box_entity_idx = scene.sim.rigid_solver.entities.index(box)
-    sphere_entity_idx = scene.sim.fem_solver.entities.index(sphere)
+    cloth_entity_idx = scene.fem_solver.entities.index(cloth)
+    box_entity_idx = scene.rigid_solver.entities.index(box)
+    sphere_entity_idx = scene.fem_solver.entities.index(sphere)
     objs_kwargs = {
         obj: dict(solver_type=solver_type, idx=idx)
         for obj, solver_type, idx in (
@@ -137,7 +147,7 @@ def test_objects_freefall(n_envs, show_viewer):
 
     # Run simulation and validate dynamics equations at each step
     p_prev, v_prev = p_0.copy(), v_0.copy()
-    for _i in range(NUM_STEPS):
+    for _i in range(NUM_SUBSTEPS // n_substeps):
         # Move forward in time
         scene.step()
 
@@ -145,15 +155,16 @@ def test_objects_freefall(n_envs, show_viewer):
             # Get new position
             p_i = get_ipc_positions(scene, **obj_kwargs, envs_idx=envs_idx)
 
-            # Estimate velocity by finite difference: v_{n+1} = (x_{n+1} - x_n) / DT
-            v_i = (p_i - p_prev[obj]) / DT
+            # Estimate velocity by finite difference over the step, which the Euler scheme makes the mean over its
+            # substeps: (x_{n+m} - x_n) / (m * DT)
+            v_i = (p_i - p_prev[obj]) / (n_substeps * DT)
 
-            # Compute estimated position and velocity
-            expected_v = v_prev[obj] + GRAVITY * DT
-            expected_p = p_prev[obj] + expected_v * DT
+            # Compute estimated position and velocity, accumulating one Euler substep at a time
+            expected_v = v_prev[obj] + GRAVITY * DT * (n_substeps + 1) / 2
+            expected_p = p_prev[obj] + expected_v * (n_substeps * DT)
 
             # Update for next iteration
-            p_prev[obj], v_prev[obj] = p_i, v_i
+            p_prev[obj], v_prev[obj] = p_i, v_prev[obj] + GRAVITY * DT * n_substeps
 
             # FIXME: This test does not pass for sphere entity...
             if obj is sphere:
@@ -166,13 +177,13 @@ def test_objects_freefall(n_envs, show_viewer):
     for obj in objs_kwargs.keys():
         # Validate centroid consistency
         ipc_centroid = p_prev[obj].mean(axis=-2)
-        gs_centroid = obj.get_state().pos.mean(axis=-2)
+        gs_centroid = obj.get_pos() if obj is box else obj.get_verts_pos().mean(axis=-2)
         assert_allclose(ipc_centroid, gs_centroid, atol=TOL_SINGLE)
 
         # Validate centroidal total displacement: 0.5 * GRAVITY * t * (t + DT)
         # FEM entities (cloth) deform during freefall, causing small centroid drift — use looser tolerance.
         p_delta = p_prev[obj] - p_0[obj]
-        expected_displacement = 0.5 * GRAVITY * NUM_STEPS * (NUM_STEPS + 1) * DT**2
+        expected_displacement = 0.5 * GRAVITY * NUM_SUBSTEPS * (NUM_SUBSTEPS + 1) * DT**2
         assert_allclose(p_delta.mean(axis=-2), expected_displacement, tol=2e-3 if isinstance(obj, FEMEntity) else 1e-3)
 
         # FIXME: This test does not pass for sphere entity...
@@ -217,13 +228,13 @@ def test_ground_clearance(n_envs, show_viewer):
     for y, resistance in ((-0.4, 1e2), (-0.2, 1e3), (0.0, 1e4), (0.2, 1e5), (0.4, 1e6)):
         cube = scene.add_entity(
             gs.morphs.Box(
-                pos=(0.0, y, 0.05),
                 size=(0.08, 0.08, 0.08),
+                pos=(0.0, y, 0.05),
             ),
             material=gs.materials.Rigid(
                 rho=200.0,
-                coup_type="ipc_only",
                 coup_friction=0.0,
+                coup_type="ipc_only",
                 contact_resistance=resistance,
             ),
         )
@@ -276,8 +287,8 @@ def test_ground_sliding(n_envs, show_viewer):
     scene.add_entity(
         gs.morphs.Plane(),
         material=gs.materials.Rigid(
-            coup_type="ipc_only",
             coup_friction=0.25,
+            coup_type="ipc_only",
         ),
     )
 
@@ -285,12 +296,12 @@ def test_ground_sliding(n_envs, show_viewer):
     for y, mu in ((-0.4, 0.0), (-0.2, 0.01), (0.0, 0.04), (0.2, 0.09), (0.4, 0.16)):
         cube = scene.add_entity(
             gs.morphs.Box(
-                pos=(0.0, y, 0.12),
                 size=(0.08, 0.08, 0.08),
+                pos=(0.0, y, 0.12),
             ),
             material=gs.materials.Rigid(
-                coup_type="ipc_only",
                 coup_friction=mu,
+                coup_type="ipc_only",
             ),
         )
         cubes.append(cube)
@@ -339,41 +350,41 @@ def test_contact_pair_friction_resistance(enable_rigid_rigid_contact):
     )
     rigid_a = scene.add_entity(
         gs.morphs.Box(
-            pos=(0.0, 0.0, 0.12),
             size=(0.05, 0.05, 0.05),
+            pos=(0.0, 0.0, 0.12),
         ),
         material=gs.materials.Rigid(
-            coup_type="ipc_only",
             coup_friction=0.25,
+            coup_type="ipc_only",
             contact_resistance=9.0,
         ),
     )
     rigid_b = scene.add_entity(
         gs.morphs.Box(
-            pos=(0.2, 0.0, 0.12),
             size=(0.05, 0.05, 0.05),
+            pos=(0.2, 0.0, 0.12),
         ),
         material=gs.materials.Rigid(
-            coup_type="ipc_only",
             coup_friction=0.64,
+            coup_type="ipc_only",
             contact_resistance=16.0,
         ),
     )
     rigid_c = scene.add_entity(
         gs.morphs.Box(
-            pos=(-0.2, 0.0, 0.12),
             size=(0.05, 0.05, 0.05),
+            pos=(-0.2, 0.0, 0.12),
         ),
         material=gs.materials.Rigid(
-            coup_type="ipc_only",
             coup_friction=0.16,
+            coup_type="ipc_only",
             contact_resistance=None,
         ),
     )
     fem = scene.add_entity(
         morph=gs.morphs.Box(
-            pos=(0.4, 0.0, 0.12),
             size=(0.05, 0.05, 0.05),
+            pos=(0.4, 0.0, 0.12),
         ),
         material=gs.materials.FEM.Elastic(
             E=5e4,
@@ -444,8 +455,8 @@ def test_objects_colliding(n_envs, show_viewer):
     scene.add_entity(
         gs.morphs.Plane(),
         material=gs.materials.Rigid(
-            coup_type="ipc_only",
             coup_friction=0.5,
+            coup_type="ipc_only",
         ),
     )
 
@@ -509,9 +520,9 @@ def test_objects_colliding(n_envs, show_viewer):
     objs_kwargs = {
         obj: dict(solver_type=solver_type, idx=idx)
         for obj, solver_type, idx in (
-            (cloth, "cloth", scene.sim.fem_solver.entities.index(cloth)),
-            (box, "rigid", scene.sim.rigid_solver.entities.index(box)),
-            (sphere, "fem", scene.sim.fem_solver.entities.index(sphere)),
+            (cloth, "cloth", scene.fem_solver.entities.index(cloth)),
+            (box, "rigid", scene.rigid_solver.entities.index(box)),
+            (sphere, "fem", scene.fem_solver.entities.index(sphere)),
         )
     }
     p_history = {obj: [] for obj in objs_kwargs.keys()}
@@ -572,22 +583,22 @@ def test_momentum_conservation(n_envs, show_viewer):
 
     blob = scene.add_entity(
         morph=gs.morphs.Sphere(
-            pos=(0.3, 0.0, 0.4),
             radius=0.1,
+            pos=(0.3, 0.0, 0.4),
         ),
         material=gs.materials.FEM.Elastic(
             E=1.0e5,
             nu=0.45,
             rho=1000.0,
-            model="stable_neohookean",
             friction_mu=0.0,
+            model="stable_neohookean",
         ),
     )
 
     rigid_cube = scene.add_entity(
         morph=gs.morphs.Box(
-            pos=(0.0, 0.0, 0.4),
             size=(0.1, 0.1, 0.1),
+            pos=(0.0, 0.0, 0.4),
             euler=(0, 0, 0),
         ),
         material=gs.materials.Rigid(
@@ -605,7 +616,7 @@ def test_momentum_conservation(n_envs, show_viewer):
 
     rigid_cube.set_dofs_velocity((*VELOCITY, 0.0, 0.0, 0.0))
 
-    fem_entity_idx = scene.sim.fem_solver.entities.index(blob)
+    fem_entity_idx = scene.fem_solver.entities.index(blob)
     assert len(find_ipc_geometries(scene, solver_type="fem", idx=fem_entity_idx, env_idx=0)) == 1
 
     rigid_link = rigid_cube.base_link
@@ -613,7 +624,7 @@ def test_momentum_conservation(n_envs, show_viewer):
     assert rigid_link.idx in ipc_links_idx
     assert rigid_link in coupler._abd_slots_by_link
 
-    cube_mass = rigid_cube.get_mass()
+    cube_mass = tensor_to_array(rigid_cube.get_mass())
 
     # Read actual FEM mass from IPC geometry (mesh mass != analytical sphere mass due to tet discretization).
     blob_radius = blob.morph.radius
@@ -627,13 +638,15 @@ def test_momentum_conservation(n_envs, show_viewer):
     assert_allclose(blob_mass, blob_analytical_mass, rtol=0.01)
 
     total_p_history = []
-    momentum_0 = VELOCITY * cube_mass
+    momentum_0 = VELOCITY * cube_mass[..., None]
 
     dist_min = np.array(float("inf"))
     fem_positions_prev = None  # FEM initial velocity is zero
     for step in range(int(DURATION / DT)):
-        cube_vel = tensor_to_array(rigid_cube.get_links_vel(links_idx_local=0, ref="link_com")[..., 0, :])
-        rigid_linear_momentum = cube_mass * cube_vel
+        cube_vel = tensor_to_array(
+            rigid_cube.get_links_vel(links_idx_local=0, ref=gs.link_ref_frame.link_COM)[..., 0, :]
+        )
+        rigid_linear_momentum = cube_mass[..., None] * cube_vel
 
         fem_proc_geo = get_ipc_merged_geometry(scene, solver_type="fem", idx=fem_entity_idx, env_idx=0)
         fem_positions = fem_proc_geo.positions().view().squeeze(axis=-1)
@@ -703,14 +716,14 @@ def test_single_joint(n_envs, coup_type, joint_type, fixed, show_viewer):
             enable_collision=False,
         ),
         coupler_options=gs.options.IPCCouplerOptions(
+            newton_tolerance=1e-2,
+            newton_translation_tolerance=1e-2,
+            newton_semi_implicit_enable=False,
+            linear_system_tolerance=1e-3,
             contact_d_hat=CONTACT_MARGIN,
             constraint_strength_translation=1,
             constraint_strength_rotation=1,
             enable_rigid_rigid_contact=False,
-            newton_tolerance=1e-2,
-            newton_translation_tolerance=1e-2,
-            linear_system_tolerance=1e-3,
-            newton_semi_implicit_enable=False,
             two_way_coupling=True,
         ),
         viewer_options=gs.options.ViewerOptions(
@@ -723,8 +736,8 @@ def test_single_joint(n_envs, coup_type, joint_type, fixed, show_viewer):
     scene.add_entity(
         gs.morphs.Plane(),
         material=gs.materials.Rigid(
-            coup_type="ipc_only",
             coup_friction=0.5,
+            coup_type="ipc_only",
         ),
     )
 
@@ -851,8 +864,13 @@ def test_apply_forces_base_link(n_envs, constraint_strength, show_viewer):
     )
 
     box = scene.add_entity(
-        gs.morphs.Box(size=(0.05, 0.05, 0.05), pos=POS),
-        material=gs.materials.Rigid(coup_type="two_way_soft_constraint"),
+        gs.morphs.Box(
+            size=(0.05, 0.05, 0.05),
+            pos=POS,
+        ),
+        material=gs.materials.Rigid(
+            coup_type="two_way_soft_constraint",
+        ),
     )
 
     scene.build(n_envs=n_envs)

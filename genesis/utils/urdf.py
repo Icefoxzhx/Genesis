@@ -1,3 +1,4 @@
+import dataclasses
 import os
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -9,9 +10,11 @@ import xacro
 
 import genesis as gs
 import genesis.utils.gltf as gltf_utils
+from genesis.constants import GLTF_FORMATS, XACRO_FORMAT
 from genesis.ext import urdfpy
 
 from . import geom as gu
+from . import mesh as mu
 from .misc import get_assets_dir
 
 
@@ -130,8 +133,14 @@ def order_links_depth_first(l_infos, j_infos, links_g_infos=None):
     return new_l_infos, new_j_infos, links_g_infos, ordered_links_idx
 
 
-def parse_urdf(morph, surface):
-    if isinstance(morph.file, (str, Path)):
+def parse_urdf(
+    morph: "gs.morphs.URDF | gs.morphs.Drone", surface: "gs.surfaces.Surface"
+) -> tuple[list[dict], list[list[dict]], list[list[dict]], list[dict]]:
+    if morph.is_format(XACRO_FORMAT):
+        # Expanded by the parser reading it, so the morph keeps the file provided by the user (see 'parse_xml' in mjcf.py)
+        parent_dir = os.getcwd()
+        robot = load_xacro(morph.file, morph.xacro_args)
+    elif isinstance(morph.file, (str, Path)):
         # Inline XML content parses directly; a file path does not and falls back to reading from disk.
         try:
             node = ET.fromstring(morph.file)
@@ -143,7 +152,9 @@ def parse_urdf(morph, surface):
             robot = urdfpy.URDF.load(path)
     else:
         parent_dir = os.getcwd()
-        robot = morph.file
+        # The caller's model is parsed on a copy: the scaling and fixed-link merging below write into it, and the MuJoCo
+        # pass parses the same object again (see parse_xml in mjcf.py).
+        robot = morph.file.copy()
 
     # Merge links connected by fixed joints
     if morph.merge_fixed_links:
@@ -197,16 +208,17 @@ def parse_urdf(morph, surface):
 
                 # One asset may contain multiple meshes (.obj, .glb, ...)
                 mesh_path = urdfpy.utils.get_filename(parent_dir, geometry.filename)
-                tmeshes = geometry.meshes
-                metadatas = [{"mesh_path": mesh_path} for _ in tmeshes]
-                mesh_surfaces = [None for _ in tmeshes]
-                if mesh_path.lower().endswith(gs.options.morphs.GLTF_FORMATS):
+                if mesh_path.lower().endswith(GLTF_FORMATS):
                     meshes = gltf_utils.parse_mesh_glb(
                         mesh_path, group_by_material=False, scale=None, is_mesh_zup=True, surface=surface
                     )
                     tmeshes, metadatas, mesh_surfaces = zip(
                         *[(mesh.trimesh, mesh.metadata, mesh.surface) for mesh in meshes]
                     )
+                else:
+                    tmeshes = geometry.meshes
+                    metadatas = [{"mesh_path": mesh_path} for _ in tmeshes]
+                    mesh_surfaces = [None for _ in tmeshes]
 
                 # Compute the absolute scale of the geometry
                 scale = float(morph.scale)
@@ -214,28 +226,41 @@ def parse_urdf(morph, surface):
                     scale *= geometry.scale
 
                 is_mesh_zup = morph.file_meshes_are_zup
-            else:
-                if isinstance(geometry, urdfpy.Box):
-                    tmesh = trimesh.creation.box(extents=geometry.size)
-                    geom_type = gs.GEOM_TYPE.BOX
-                    geom_data = np.array(geometry.size)
-                elif isinstance(geometry, urdfpy.Capsule):
-                    tmesh = trimesh.creation.capsule(radius=geometry.radius, height=geometry.length)
-                    geom_type = gs.GEOM_TYPE.CAPSULE
-                    geom_data = np.array([geometry.radius, geometry.length])
-                elif isinstance(geometry, urdfpy.Cylinder):
-                    tmesh = trimesh.creation.cylinder(radius=geometry.radius, height=geometry.length)
-                    geom_type = gs.GEOM_TYPE.CYLINDER
-                    geom_data = np.array([geometry.radius, geometry.length])
-                elif isinstance(geometry, urdfpy.Sphere):
-                    if geom_is_col:
-                        tmesh = trimesh.creation.icosphere(radius=geometry.radius, subdivisions=2)
+                # The scale and the orientation of the meshes are those the robot description gives the file
+                asset_scale = tuple(np.broadcast_to(scale, 3).tolist())
+                for i_m, metadata in enumerate(metadatas):
+                    if "asset" in metadata:
+                        asset = dataclasses.replace(metadata["asset"], scale=asset_scale, is_zup=is_mesh_zup)
                     else:
-                        tmesh = trimesh.creation.icosphere(radius=geometry.radius)
-                    geom_type = gs.GEOM_TYPE.SPHERE
-                    geom_data = np.array([geometry.radius])
-                else:
-                    gs.raise_exception(f"Unsupported primitive geometry: {geometry}")
+                        geometry_name = None if len(tmeshes) == 1 else tmeshes[i_m].metadata.get("name")
+                        asset = mu.MeshFileAsset(mesh_path, geometry_name, scale=asset_scale, is_zup=is_mesh_zup)
+                    metadata["asset"] = asset
+            else:
+                match geometry:
+                    case urdfpy.Box():
+                        tmesh = trimesh.creation.box(extents=geometry.size)
+                        geom_type = gs.GEOM_TYPE.BOX
+                        geom_data = np.array(geometry.size)
+                    case urdfpy.Capsule():
+                        count = mu.COLLISION_CAPSULE_COUNT if geom_is_col else None
+                        tmesh = mu.create_capsule(
+                            radius=geometry.radius, height=geometry.length, count=count, color=None
+                        )
+                        geom_type = gs.GEOM_TYPE.CAPSULE
+                        geom_data = np.array([geometry.radius, geometry.length])
+                    case urdfpy.Cylinder():
+                        tmesh = trimesh.creation.cylinder(radius=geometry.radius, height=geometry.length)
+                        geom_type = gs.GEOM_TYPE.CYLINDER
+                        geom_data = np.array([geometry.radius, geometry.length])
+                    case urdfpy.Sphere():
+                        if geom_is_col:
+                            tmesh = trimesh.creation.icosphere(radius=geometry.radius, subdivisions=2)
+                        else:
+                            tmesh = trimesh.creation.icosphere(radius=geometry.radius)
+                        geom_type = gs.GEOM_TYPE.SPHERE
+                        geom_data = np.array([geometry.radius])
+                    case _:
+                        gs.raise_exception(f"Unsupported primitive geometry: {geometry}")
 
                 tmeshes = [tmesh]
 
@@ -251,14 +276,33 @@ def parse_urdf(morph, surface):
                 is_mesh_material = False
                 if geom_is_col:
                     geom_surface = gs.surfaces.Collision()
+                # The asset material is checked last, since hashing it reads its whole texture. trimesh gives a mesh
+                # holding texture coordinates and no material its placeholder material, which states nothing about the
+                # appearance the asset authored.
                 elif (
                     surface.texture is None
-                    and getattr(geom_prop, "material") is not None
-                    and geom_prop.material.color is not None
-                    and (morph.prioritize_urdf_material or not tmesh.visual.defined)
+                    and geom_prop.material is not None
+                    and (geom_prop.material.texture is not None or geom_prop.material.color is not None)
+                    and (
+                        morph.prioritize_urdf_material
+                        or not tmesh.visual.defined
+                        or (
+                            isinstance(tmesh.visual, trimesh.visual.texture.TextureVisuals)
+                            and hash(tmesh.visual.material) == hash(trimesh.visual.material.empty_material())
+                        )
+                    )
                 ):
                     is_urdf_material = True
-                    geom_surface = gs.surfaces.Default(color=geom_prop.material.color)
+                    if geom_prop.material.texture is not None:
+                        # The image stands in for the color, as it does for the material of a mesh asset (see
+                        # from_trimesh in engine/mesh.py)
+                        geom_surface = gs.surfaces.Default(
+                            diffuse_texture=gs.textures.ImageTexture(
+                                image_array=mu.PIL_to_array(geom_prop.material.texture.image)
+                            )
+                        )
+                    else:
+                        geom_surface = gs.surfaces.Default(color=geom_prop.material.color)
                 elif surface.texture is None and mesh_surface is not None:
                     # The mesh visual carries the glTF material as vertex colors, which surface-based renderers
                     # cannot read: hand them the surface parsed from the material itself.
@@ -290,12 +334,13 @@ def parse_urdf(morph, surface):
                     "quat": gu.R_to_quat(geom_prop.origin[:3, :3]),
                     "contype": 1 if geom_is_col else 0,
                     "conaffinity": 1 if geom_is_col else 0,
-                    "friction": gu.default_friction(),
                     "sol_params": gu.default_solver_params(),
                 }
                 link_g_infos.append(g_info)
 
     #########################  non-base joints and links #########################
+    joints_name_negative_effort = []
+    joints_name_zero_effort = []
     for joint in robot.joints:
         idx = link_name_to_idx[joint.child]
         l_info = l_infos[idx]
@@ -383,12 +428,13 @@ def parse_urdf(morph, surface):
 
         joint_friction, joint_damping = 0.0, 0.0
         if joint.dynamics is not None:
-            joint_friction, joint_damping = joint.dynamics.friction, joint.dynamics.damping
+            if joint.dynamics.friction is not None:
+                joint_friction = joint.dynamics.friction
+            if joint.dynamics.damping is not None:
+                joint_damping = joint.dynamics.damping
         j_info["dofs_frictionloss"] = np.full(j_info["n_dofs"], joint_friction)
         j_info["dofs_damping"] = np.full(j_info["n_dofs"], joint_damping)
         j_info["dofs_armature"] = np.zeros(j_info["n_dofs"])
-        if joint.joint_type not in ("floating", "fixed") and morph.default_armature is not None:
-            j_info["dofs_armature"] = np.full((j_info["n_dofs"],), morph.default_armature)
 
         kp = gu.default_dofs_kp(j_info["n_dofs"])
         kv = gu.default_dofs_kv(j_info["n_dofs"])
@@ -402,7 +448,26 @@ def parse_urdf(morph, surface):
 
         j_info["dofs_force_range"] = np.tile([-np.inf, np.inf], (j_info["n_dofs"], 1))
         if joint.limit is not None and joint.limit.effort is not None:
-            j_info["dofs_force_range"] = np.tile([-joint.limit.effort, joint.limit.effort], (j_info["n_dofs"], 1))
+            effort = joint.limit.effort
+            if effort < 0.0:
+                joints_name_negative_effort.append(joint.name)
+                effort = -effort
+            if effort > 0.0:
+                j_info["dofs_force_range"] = np.tile([-effort, effort], (j_info["n_dofs"], 1))
+            else:
+                joints_name_zero_effort.append(joint.name)
+
+    if joints_name_negative_effort:
+        gs.logger.warning(
+            f"(URDF) Joints {joints_name_negative_effort} have negative effort. Using their absolute values."
+        )
+    # A zero effort is read as unbounded like MuJoCo and Isaac Sim, rather than as unactuated like the ROS stack and
+    # Drake, since several CAD exporters write effort="0" for every joint whose effort the user left empty.
+    if joints_name_zero_effort:
+        gs.logger.info(
+            f'(URDF) Joints {joints_name_zero_effort} have effort="0", so their actuation force is unbounded. Call '
+            "'set_dofs_force_range' with a zero range to make them unactuated."
+        )
 
     # Apply scaling factor
     for l_info, link_j_infos, link_g_infos in zip(l_infos, links_j_infos, links_g_infos):
@@ -417,6 +482,8 @@ def parse_urdf(morph, surface):
             j_info["pos"] *= morph.scale
         for g_info in link_g_infos:
             g_info["pos"] *= morph.scale
+            if g_info["data"] is not None:
+                g_info["data"] *= morph.scale
 
     # Re-order kinematic tree info
     l_infos, links_j_infos, links_g_infos, _ = order_links_depth_first(l_infos, links_j_infos, links_g_infos)
@@ -435,16 +502,22 @@ def parse_equalities(robot, morph):
                 f"Joint '{joint.name}' mimics '{joint.mimic.joint}' with multiplier {joint.mimic.multiplier} and offset {joint.mimic.offset}"
             )
 
+            mimic_joint = robot.joint_map[joint.mimic.joint]
+            follower_scale = morph.scale if joint.joint_type == "prismatic" else 1.0
+            driver_scale = morph.scale if mimic_joint.joint_type == "prismatic" else 1.0
+
             eq_info = dict()
             eq_info["type"] = gs.EQUALITY_TYPE.JOINT
             eq_info["name"] = f"mimic_{joint.name}_to_{joint.mimic.joint}"
             eq_info["objs_name"] = (joint.name, joint.mimic.joint)
             eq_info["sol_params"] = gu.default_solver_params()
 
+            # eq_data[0:5] stores a0..a4 in q_follower - q_follower0 = sum(a_k * (q_driver - q_driver0)^k).
+            # A model scale transforms a_k to s_f * a_k / s_d**k, where s_f and s_d are morph.scale for
+            # prismatic coordinates and 1.0 for revolute coordinates.
             eq_info["data"] = np.zeros([11])
-            eq_info["data"][0] = joint.mimic.offset
-            eq_info["data"][1] = joint.mimic.multiplier
-            eq_info["data"][:6] *= morph.scale
+            eq_info["data"][0] = follower_scale * joint.mimic.offset
+            eq_info["data"][1] = follower_scale / driver_scale * joint.mimic.multiplier
 
             eqs_info.append(eq_info)
 
@@ -497,11 +570,6 @@ def translate_inertia(I, m, dist):
     identity_matrix = np.eye(3)
     translation_matrix = m * (dist_squared * identity_matrix - np.outer(dist, dist))
     return I + translation_matrix
-
-
-def rotate_inertia(I, R):
-    """Rotate inertia tensor I by rotation matrix R."""
-    return R @ I @ R.T
 
 
 def principal_axes_rot(I, tol=1e-3):
@@ -578,17 +646,18 @@ def compose_inertial_properties(mass1, com1, inertia1, mass2, com2, inertia2):
         combined_com: Combined center of mass (3,) array
         combined_inertia: Combined inertia tensor (3,3) array
     """
+    if mass1 < 0.0 or mass2 < 0.0:
+        gs.raise_exception(f"The mass of a body cannot be negative, got {mass1} and {mass2}.")
     combined_mass = mass1 + mass2
-    if combined_mass < gs.EPS:
-        gs.raise_exception("Combined mass is less than EPS")
-    combined_com = (mass1 * com1 + mass2 * com2) / combined_mass
-    inertia1_new = translate_inertia(inertia1, mass1, combined_com - com1)
-    inertia2_new = translate_inertia(inertia2, mass2, combined_com - com2)
-    combined_inertia = inertia1_new + inertia2_new
+    # Two massless bodies have no center of mass, the one of the first body standing for it
+    combined_com = (mass1 * com1 + mass2 * com2) / combined_mass if combined_mass > 0.0 else com1
+    inertia1_translated = translate_inertia(inertia1, mass1, combined_com - com1)
+    inertia2_translated = translate_inertia(inertia2, mass2, combined_com - com2)
+    combined_inertia = inertia1_translated + inertia2_translated
     return combined_mass, combined_com, combined_inertia
 
 
-def merge_inertia(link1, link2):
+def merge_inertia(link1: urdfpy.Link, link2: urdfpy.Link) -> None:
     """Combine two links with fixed joint."""
     if link2.inertial is None:
         return
@@ -601,42 +670,22 @@ def merge_inertia(link1, link2):
     elif link1.inertial.origin is None:
         link1.inertial.origin = np.eye(4, dtype=np.float64)
 
-    m1 = link1.inertial.mass
-    m2 = link2.inertial.mass
-
-    com1, R1 = link1.inertial.origin[:3, 3], link1.inertial.origin[:3, :3]
-    com2, R2 = link2.inertial.origin[:3, 3], link2.inertial.origin[:3, :3]
-
-    combined_mass = m1 + m2
-    if combined_mass > gs.EPS:
-        combined_com = (m1 * com1 + m2 * com2) / combined_mass
-    else:
-        combined_com = com1
-
-    # Rotate and translate inertia tensors to the new center of mass
-    inertia1_rotated = rotate_inertia(link1.inertial.inertia, R1)
-    inertia2_rotated = rotate_inertia(link2.inertial.inertia, R2)
-
-    inertia1_new = translate_inertia(inertia1_rotated, m1, combined_com - com1)
-    inertia2_new = translate_inertia(inertia2_rotated, m2, combined_com - com2)
-
-    # Combine the inertia tensors
-    combined_inertia = inertia1_new + inertia2_new
+    R1, R2 = link1.inertial.origin[:3, :3], link2.inertial.origin[:3, :3]
+    # The combined inertia is expressed in the frame of the combined center of mass, axes aligned with the link
+    combined_mass, combined_com, combined_inertia = compose_inertial_properties(
+        link1.inertial.mass,
+        link1.inertial.origin[:3, 3],
+        R1 @ link1.inertial.inertia @ R1.T,
+        link2.inertial.mass,
+        link2.inertial.origin[:3, 3],
+        R2 @ link2.inertial.inertia @ R2.T,
+    )
 
     # Set the properties of the combined link
     link1.inertial.mass = combined_mass
     link1.inertial.origin[:3, 3] = combined_com
     link1.inertial.origin[:3, :3] = np.eye(3)  # Reset rotation to identity since it's now aligned
     link1.inertial.inertia = combined_inertia
-
-
-def transform_inertial(inertial, transform):
-    if inertial is None:
-        return None
-
-    new_origin = transform @ inertial
-
-    return urdfpy.Inertial(origin=new_origin, mass=inertial.mass, inertia=inertial.inertia)
 
 
 def update_subtree(links, joints, root_name, transform):

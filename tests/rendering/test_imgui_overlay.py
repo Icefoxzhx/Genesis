@@ -2,6 +2,7 @@
 
 import os
 import sys
+import time
 
 import numpy as np
 import pytest
@@ -9,15 +10,8 @@ import pytest
 import genesis as gs
 from genesis.ext.pyrender.overlay import ImGuiOverlayPlugin
 
-from ..conftest import IS_INTERACTIVE_VIEWER_AVAILABLE
-from ..utils import assert_allclose, assert_pixel_match, rgb_array_to_png_bytes
-
-try:
-    import imgui_bundle  # noqa: F401
-
-    _IMGUI_BUNDLE_AVAILABLE = True
-except ImportError:
-    _IMGUI_BUNDLE_AVAILABLE = False
+from ..conftest import IS_INTERACTIVE_VIEWER_AVAILABLE, SKIP_NO_IMGUI_BUNDLE, is_imgui_bundle_supported
+from ..utils.assertions import assert_allclose, assert_pixel_match, rgb_array_to_png_bytes
 
 
 def _apply_deterministic_imgui_overrides(monkeypatch):
@@ -48,15 +42,17 @@ def _apply_deterministic_imgui_overrides(monkeypatch):
 
     monkeypatch.setattr(ImGuiOverlayPlugin, "on_draw", _on_draw_deterministic)
 
-    # Discard the plugin's 18 px ``ImFontConfig`` so ProggyClean loads at its native 13 px. ProggyClean is a bitmap
-    # font, so glyph rasterization is a memcpy on every renderer (stb_truetype is not byte-identical across software
-    # vs hardware OpenGL). The patch must run before the plugin's lazy ``_init_imgui`` so the renderer uploads the
-    # font texture at the correct size from the start.
-    original_add_font_default = imgui.ImFontAtlas.add_font_default
-    monkeypatch.setattr(imgui.ImFontAtlas, "add_font_default", lambda atlas, _=None: original_add_font_default(atlas))
+    # Discard the plugin's 18 px ``ImFontConfig`` and load ProggyClean, the bitmap font, at its native 13 px, so glyph
+    # rasterization is a memcpy on every renderer. It is named explicitly since ``add_font_default`` picks the vector
+    # font. The patch must run before the plugin's lazy ``_init_imgui`` so the renderer uploads the font texture at the
+    # correct size from the start.
+    original_add_font_default_bitmap = imgui.ImFontAtlas.add_font_default_bitmap
+    monkeypatch.setattr(
+        imgui.ImFontAtlas, "add_font_default", lambda atlas, _=None: original_add_font_default_bitmap(atlas)
+    )
 
-    # Disable shape anti-aliasing (lines, fills, textured-line shortcut) and baked thick-line atlas entries so window
-    # borders and button rounding do not drift between renderers either.
+    # Disable shape anti-aliasing (lines and fills) and baked thick-line atlas entries so window borders and button
+    # rounding do not drift between renderers either.
     original_init_imgui = ImGuiOverlayPlugin._init_imgui
 
     def _init_imgui_deterministic(self):
@@ -64,9 +60,10 @@ def _apply_deterministic_imgui_overrides(monkeypatch):
         if not self._available:
             return
         style = self._imgui.get_style()
+        # The font renders at the style font size, which the plugin sets to its own 18 px before loading the font
+        style.font_size_base = 13.0
         style.anti_aliased_lines = False
         style.anti_aliased_fill = False
-        style.anti_aliased_lines_use_tex = False
         # Pyglet's backend sets ``display_framebuffer_scale`` from the window's pixel ratio (2.0 on Retina macOS,
         # 1.0 on most Linux runners); ImGui scales vertex positions by that factor, so the same layout produces
         # different pixel grids across platforms. Pin to 1.0 so vertex positions are byte-identical everywhere.
@@ -86,33 +83,34 @@ def _apply_deterministic_imgui_overrides(monkeypatch):
     def _capture_pending_entities_basename(self):
         orig_capture(self)
         for entity_kwargs in self._pending_entities_kwargs.values():
-            morph = entity_kwargs["morph"]
-            if isinstance(morph, gs.morphs.FileMorph):
-                morph.file = os.path.basename(morph.file)
+            spec = entity_kwargs["spec"]
+            if isinstance(spec.morph, gs.morphs.FileMorph):
+                morph = spec.morph.model_copy(update={"file": os.path.basename(spec.morph.file)})
+                entity_kwargs["spec"] = spec.model_copy(update={"morph": morph})
 
     monkeypatch.setattr(ImGuiOverlayPlugin, "_capture_pending_entities_kwargs", _capture_pending_entities_basename)
 
 
 def _build_default_scene(*, enable_gui, run_in_thread=False):
     scene = gs.Scene(
+        vis_options=gs.options.VisOptions(
+            shadow=False,
+        ),
         viewer_options=gs.options.ViewerOptions(
             # Keep ``res`` small enough to fit the virtual display area of GitHub-hosted Apple M1 macos-15 runners:
             # the on-screen capture below reads from the window framebuffer, whose size the OS clamps to the display.
             res=(640, 480),
-            camera_pos=(4.5, -1.2, 2.5),
-            camera_lookat=(0.0, -1.2, 0.5),
             # The snapshot test keeps the default ``run_in_thread=False``: its capture path calls
             # ``pyrender_viewer.on_draw`` and reads the window framebuffer directly, which can only run on the
             # thread that owns the GL context.
             run_in_thread=run_in_thread,
+            camera_pos=(4.5, -1.2, 2.5),
+            camera_lookat=(0.0, -1.2, 0.5),
             # ``_render_help_text`` rasterizes "[i]: show keyboard instructions" via Genesis's own font path,
             # which is not byte-identical across software / hardware renderers; disable it so the captured
             # frame contains only the deterministic ImGui overlay.
             enable_help_text=False,
             enable_gui=enable_gui,
-        ),
-        vis_options=gs.options.VisOptions(
-            shadow=False,
         ),
         profiling_options=gs.options.ProfilingOptions(
             show_FPS=False,
@@ -158,7 +156,7 @@ def _build_default_scene(*, enable_gui, run_in_thread=False):
 @pytest.mark.slow  # ~250s
 @pytest.mark.required
 @pytest.mark.skipif(not IS_INTERACTIVE_VIEWER_AVAILABLE, reason="Interactive viewer not supported on this platform.")
-@pytest.mark.skipif(not _IMGUI_BUNDLE_AVAILABLE, reason="imgui-bundle not installed (no Python 3.10 wheels).")
+@pytest.mark.skipif(not is_imgui_bundle_supported, reason=SKIP_NO_IMGUI_BUNDLE)
 def test_control_panel(png_snapshot, monkeypatch):
     scene = _build_default_scene(enable_gui=False)
 
@@ -177,14 +175,14 @@ def test_control_panel(png_snapshot, monkeypatch):
     pyrender_viewer = scene.viewer._pyrender_viewer
     pyrender_viewer.switch_to()
     pyrender_viewer.on_draw()
-    rgb = pyrender_viewer._renderer.jit.read_color_buf(*pyrender_viewer._viewport_size, rgba=False)
+    rgb = pyrender_viewer._renderer.jit.read_color_buf(*pyrender_viewer._viewport_size)
     assert rgb_array_to_png_bytes(rgb) == png_snapshot
 
 
 @pytest.mark.slow  # ~250s
 @pytest.mark.required
 @pytest.mark.skipif(not IS_INTERACTIVE_VIEWER_AVAILABLE, reason="Interactive viewer not supported on this platform.")
-@pytest.mark.skipif(not _IMGUI_BUNDLE_AVAILABLE, reason="imgui-bundle not installed (no Python 3.10 wheels).")
+@pytest.mark.skipif(not is_imgui_bundle_supported, reason=SKIP_NO_IMGUI_BUNDLE)
 @pytest.mark.parametrize("performance_mode", [False, True])
 def test_editing_controls(png_snapshot, monkeypatch):
     # The scene-editing controls (Rebuild Scene, Add Entity, per-entity scale & remove) render enabled in normal
@@ -203,14 +201,13 @@ def test_editing_controls(png_snapshot, monkeypatch):
     pyrender_viewer = scene.viewer._pyrender_viewer
     pyrender_viewer.switch_to()
     pyrender_viewer.on_draw()
-    rgb = pyrender_viewer._renderer.jit.read_color_buf(*pyrender_viewer._viewport_size, rgba=False)
+    rgb = pyrender_viewer._renderer.jit.read_color_buf(*pyrender_viewer._viewport_size)
     assert rgb_array_to_png_bytes(rgb) == png_snapshot
 
 
-@pytest.mark.slow  # ~200s
 @pytest.mark.required
 @pytest.mark.skipif(not IS_INTERACTIVE_VIEWER_AVAILABLE, reason="Interactive viewer not supported on this platform.")
-@pytest.mark.skipif(not _IMGUI_BUNDLE_AVAILABLE, reason="imgui-bundle not installed (no Python 3.10 wheels).")
+@pytest.mark.skipif(not is_imgui_bundle_supported, reason=SKIP_NO_IMGUI_BUNDLE)
 def test_runtime_plugin_toggle_and_pause():
     from genesis.ext.pyrender.overlay.plugin import TOGGLEABLE_PLUGINS
     from genesis.vis.viewer_plugins import MouseInteractionPlugin, ViewerPlugin
@@ -239,6 +236,8 @@ def test_runtime_plugin_toggle_and_pause():
 
     scene = _build_default_scene(enable_gui=True)
     scene.build()
+    cube = scene.get_entity("cube")
+    cube_init_pos = cube.get_pos()
     viewer = scene.viewer
     pyrender_viewer = viewer._pyrender_viewer
     pyrender_viewer.switch_to()
@@ -255,19 +254,35 @@ def test_runtime_plugin_toggle_and_pause():
     assert mouse in pyrender_viewer.plugins
     pyrender_viewer.on_draw()
 
-    # The plugin acts on bodies through physics, so it is active only while the simulation advances scene.t: advancing
-    # steps mark it running, while steps vetoed by an overlay pause mark it inactive and drop any held link.
+    # The plugin acts on bodies through physics, so it is active only while the simulation advances: advancing steps
+    # mark it running, while steps vetoed by an overlay pause mark it inactive and drop any held link.
     scene.step()
-    scene.step()
-    assert mouse._sim_running
+    assert mouse._is_sim_running
     overlay.interactive_scene.pause()
     scene.step()
-    scene.step()
-    assert not mouse._sim_running
+    assert not mouse._is_sim_running
     assert mouse._held_link is None
+    # A paused step waits for the next refresh of the viewer, never for the simulation pace, so that the GUI stays
+    # responsive while paused. The simulation pace is set to a period that no slowdown of the machine comes close to.
+    period = 600.0
+    viewer.realtime_factor = scene.dt / period
+    time_start = time.perf_counter()
+    scene.step()
+    scene.step()
+    assert 1.0 / viewer.refresh_rate < time.perf_counter() - time_start < period
+    viewer.realtime_factor = None
     overlay.interactive_scene.resume()
     scene.step()
-    assert mouse._sim_running
+    assert mouse._is_sim_running
+
+    # A reset asked for from the GUI is applied by the next step, which puts the scene back in its initial state and
+    # does not advance it
+    cube.set_pos((0.0, 0.4, 0.5))
+    assert_allclose(cube.get_pos(), (0.0, 0.4, 0.5), tol=gs.EPS)
+    overlay.interactive_scene.reset()
+    scene.step()
+    assert_allclose(cube.get_pos(), cube_init_pos, tol=gs.EPS)
+    assert_allclose(scene.get_time(), 0.0, tol=gs.EPS)
 
     # Disabling detaches it and tears down its interaction state and debug visuals.
     viewer.remove_plugin(mouse)
@@ -295,7 +310,7 @@ def test_runtime_plugin_toggle_and_pause():
 
 @pytest.mark.required
 @pytest.mark.skipif(not IS_INTERACTIVE_VIEWER_AVAILABLE, reason="Interactive viewer not supported on this platform.")
-@pytest.mark.skipif(not _IMGUI_BUNDLE_AVAILABLE, reason="imgui-bundle not installed (no Python 3.10 wheels).")
+@pytest.mark.skipif(not is_imgui_bundle_supported, reason=SKIP_NO_IMGUI_BUNDLE)
 @pytest.mark.parametrize("performance_mode", [False])
 def test_scene_rebuild():
     # enable_gui makes the overlay own an InteractiveScene and rebuild the scene in place: the same Scene
@@ -303,8 +318,8 @@ def test_scene_rebuild():
     # manual InteractiveScene. A Rebuild click only queues the request; scene.step() applies it on its thread.
     scene = _build_default_scene(enable_gui=True, run_in_thread=(sys.platform == "linux"))
     # A UV-mapped mesh with an image texture, so the capture comparison below catches the renderer swap invalidating
-    # GL textures shared across the rebuild.
-    scene.add_entity(
+    # GL textures shared across the rebuild. The friction set on its geoms must survive a rebuild that edits its morph.
+    duck_spec = gs.entities.Rigid(
         morph=gs.morphs.Mesh(
             file="meshes/duck/duck.obj",
             scale=0.001,
@@ -312,6 +327,25 @@ def test_scene_rebuild():
             fixed=True,
         ),
         name="duck",
+    )
+    duck_spec.select(gs.indices.Geom.at(slice(None))).set_friction(0.9)
+    scene.add_entity(spec=duck_spec)
+    # A heterogeneous entity must come back from a rebuild with every one of its variants
+    scene.add_entity(
+        morph=(
+            gs.morphs.Box(
+                size=(0.2, 0.2, 0.2),
+                pos=(-0.8, 0.8, 0.1),
+                fixed=True,
+            ),
+            gs.morphs.Cylinder(
+                radius=0.05,
+                height=0.2,
+                pos=(-0.8, 0.8, 0.1),
+                fixed=True,
+            ),
+        ),
+        name="heterogeneous",
     )
     scene.build()
 
@@ -341,6 +375,7 @@ def test_scene_rebuild():
     assert scene.viewer is not None and scene.viewer.is_alive()
     assert scene.viewer._pyrender_viewer is window_before
     assert [entity.name for entity in scene.entities] == names_before
+    assert [type(morph) for morph in scene.get_entity("heterogeneous").morphs] == [gs.morphs.Box, gs.morphs.Cylinder]
     assert_allclose(scene.viewer.camera_pose, camera_pose_before, atol=1e-4)
     qpos_before = scene.rigid_solver.get_qpos()
 
@@ -357,41 +392,80 @@ def test_scene_rebuild():
     scene.step()
     assert_allclose(scene.rigid_solver.get_qpos(), qpos_before, tol=gs.EPS)
 
+    # A scale edit hands the rebuild a new morph, so the entity is resolved again at the new scale
+    duck_aabb = scene.get_entity("duck").get_AABB()
+    digest_before = scene._desc_digest
+    duck_kwargs = plugin._pending_entities_kwargs["duck"]
+    duck_morph = duck_kwargs["spec"].morph.model_copy(update={"scale": 0.002})
+    duck_kwargs["spec"] = duck_kwargs["spec"].model_copy(update={"morph": duck_morph})
+    interactive.rebuild(entities_kwargs=plugin._pending_entities_kwargs)
+    scene.step()
+    duck_aabb_scaled = scene.get_entity("duck").get_AABB()
+    assert_allclose(duck_aabb_scaled[1] - duck_aabb_scaled[0], 2.0 * (duck_aabb[1] - duck_aabb[0]), tol=1e-3)
+    for geom in scene.get_entity("duck").geoms:
+        assert_allclose(geom.get_friction(), 0.9, tol=gs.EPS)
+    # A checkpoint restore compares against the cached digest, so the cache must follow the edit
+    assert scene._desc_digest != digest_before
 
-@pytest.mark.required
-def test_capture_pending_entities_preserves_heterogeneous_morphs():
-    scene = gs.Scene(show_viewer=False)
-    single_morph = gs.morphs.Box(size=(0.1, 0.1, 0.1))
-    single_entity = scene.add_entity(
-        morph=single_morph,
-        visualize_contact=True,
-        name="single",
+    # The runtime controls of the panel change what the window draws, and back: the frames of the links and their size,
+    # and the representation of the robot alone.
+    rigid_context = scene.rigid_solver.render_context
+    robot = scene.get_entity("panda")
+    rgbs = []
+    for method, args in (
+        (rigid_context.set_link_frames, (False,)),
+        (rigid_context.set_link_frames, (True,)),
+        (rigid_context.set_link_frame_size, (0.4,)),
+        (rigid_context.set_debug, (robot, True)),
+        (rigid_context.set_link_frames, (False,)),
+        (rigid_context.set_debug, (robot, None)),
+    ):
+        method(*args)
+        rgb, *_ = window_before.render_offscreen(
+            window_before._camera_node, window_before._renderer, rgb=True, depth=False, seg=False, normal=False
+        )
+        rgbs.append(rgb)
+    rgb_looks, rgb_frames, rgb_frames_large, rgb_robot_debug, _, rgb_restored = rgbs
+    is_frame = (rgb_frames != rgb_looks).any(axis=-1)
+    assert is_frame.any() and (rgb_frames_large != rgb_looks).any(axis=-1).sum() > is_frame.sum()
+    assert (rgb_robot_debug != rgb_frames_large).any()
+    # Rendering the same geometry again may round a color to the next level
+    assert_allclose(rgb_restored, rgb_looks, atol=1)
+
+    # The frames of the links drawn at runtime keep being drawn at their size once the scene is rebuilt
+    scene.visualizer.set_link_frames(True)
+    rgb_frames_before, *_ = window_before.render_offscreen(
+        window_before._camera_node, window_before._renderer, rgb=True, depth=False, seg=False, normal=False
     )
-    heterogeneous_morphs = (
-        gs.morphs.Box(size=(0.2, 0.2, 0.2)),
-        gs.morphs.Cylinder(radius=0.05, height=0.2),
+    interactive.rebuild(entities_kwargs=plugin._pending_entities_kwargs)
+    scene.step()
+    rgb_frames_after, *_ = window_before.render_offscreen(
+        window_before._camera_node, window_before._renderer, rgb=True, depth=False, seg=False, normal=False
     )
-    heterogeneous_entity = scene.add_entity(
-        morph=heterogeneous_morphs,
-        visualize_contact=True,
-        name="heterogeneous",
+    assert_pixel_match(rgb_frames_after, rgb_frames_before, err_msg="Rebuilt scene draws other link frames.")
+    rigid_context = scene.rigid_solver.render_context
+
+    # Switching the viewer to the debug representation gives the geoms fresh nodes, which must keep following the
+    # simulation: the arm sags under gravity once unpaused, so the frames before and after must differ.
+    interactive.set_debug_view(True)
+    interactive.resume()
+    rgb_collision_before, *_ = window_before.render_offscreen(
+        window_before._camera_node, window_before._renderer, rgb=True, depth=False, seg=False, normal=False
     )
+    for _ in range(20):
+        scene.step()
+    rgb_collision_after, *_ = window_before.render_offscreen(
+        window_before._camera_node, window_before._renderer, rgb=True, depth=False, seg=False, normal=False
+    )
+    assert (rgb_collision_after != rgb_collision_before).any(axis=-1).mean() > 0.01
 
-    plugin = ImGuiOverlayPlugin.__new__(ImGuiOverlayPlugin)
-    plugin.scene = scene
-
-    plugin._capture_pending_entities_kwargs()
-
-    single_kwargs = plugin._pending_entities_kwargs[single_entity.name]
-    assert single_kwargs["morph"] is single_morph
-    assert single_kwargs["material"] is single_entity.material
-    assert single_kwargs["surface"] is single_entity.surface
-    assert single_kwargs["visualize_contact"] is True
-
-    heterogeneous_kwargs = plugin._pending_entities_kwargs[heterogeneous_entity.name]
-    assert heterogeneous_kwargs["morph"] == heterogeneous_morphs
-    assert heterogeneous_kwargs["morph"][0] is heterogeneous_morphs[0]
-    assert heterogeneous_kwargs["morph"][1] is heterogeneous_morphs[1]
-    assert heterogeneous_kwargs["material"] is heterogeneous_entity.material
-    assert heterogeneous_kwargs["surface"] is heterogeneous_entity.surface
-    assert heterogeneous_kwargs["visualize_contact"] is True
+    # The contacts of the cube resting on the ground show once asked for, the arrows of their force cyan
+    rigid_context.set_visualize_contact(scene.get_entity("cube"), True)
+    rgb_contacts, *_ = window_before.render_offscreen(
+        window_before._camera_node, window_before._renderer, rgb=True, depth=False, seg=False, normal=False
+    )
+    arrow_pixel_counts = []
+    for rgb in (rgb_collision_after, rgb_contacts):
+        red, green, blue = np.moveaxis(rgb, -1, 0)
+        arrow_pixel_counts.append(((blue > 120) & (green > 120) & (red < 60)).sum())
+    assert arrow_pixel_counts[1] > arrow_pixel_counts[0]

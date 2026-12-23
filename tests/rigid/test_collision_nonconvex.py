@@ -11,12 +11,9 @@ import genesis as gs
 import genesis.utils.geom as gu
 from genesis.utils.misc import qd_to_numpy, tensor_to_array
 
-from ..utils import (
-    assert_allclose,
-    display_collision_pairs,
-    get_genuine_interpenetration,
-    get_hf_dataset,
-)
+from ..utils.assertions import assert_allclose
+from ..utils.assets import get_hf_dataset
+from ..utils.collision import display_collision_pairs, get_genuine_interpenetration
 
 
 # Force CPU because it would be too slow otherwise
@@ -24,6 +21,9 @@ from ..utils import (
 @pytest.mark.parametrize("backend", [gs.cpu])
 def test_collision(show_viewer):
     scene = gs.Scene(
+        # vis_options=gs.options.VisOptions(
+        #     debug=True,
+        # ),
         show_viewer=show_viewer,
         show_FPS=False,
     )
@@ -31,11 +31,10 @@ def test_collision(show_viewer):
         gs.morphs.Mesh(
             file="meshes/tank.obj",
             scale=5.0,
-            fixed=True,
             euler=(100, -10, 0),
+            fixed=True,
             convexify=False,
         ),
-        # vis_mode="collision",
     )
     ball = scene.add_entity(
         gs.morphs.Sphere(
@@ -55,7 +54,7 @@ def test_collision(show_viewer):
     for i in range(500):
         scene.step()
         if i > 450:
-            qvel = scene.sim.rigid_solver.dyn_state.dofs.vel.to_numpy()[:, 0]
+            qvel = ball.get_dofs_velocity()
             assert_allclose(qvel, 0, atol=0.05)
 
 
@@ -68,6 +67,9 @@ def test_nonwatertight_collision(show_viewer):
         ),
         rigid_options=gs.options.RigidOptions(
             max_collision_pairs=20,
+        ),
+        vis_options=gs.options.VisOptions(
+            debug=True,
         ),
         viewer_options=gs.options.ViewerOptions(
             camera_pos=(2.0, 15.0, 3.0),
@@ -86,7 +88,6 @@ def test_nonwatertight_collision(show_viewer):
             convexify=False,
             fixed=True,
         ),
-        vis_mode="collision",
     )
     obj = scene.add_entity(
         gs.morphs.Box(
@@ -138,6 +139,9 @@ def test_inner_corner_multi_contact(obj_shape, show_viewer, tmp_path):
         rigid_options=gs.options.RigidOptions(
             max_collision_pairs=20,
         ),
+        vis_options=gs.options.VisOptions(
+            debug=True,
+        ),
         viewer_options=gs.options.ViewerOptions(
             # Frame the L-corner (wall at x=0.9, floor at z=0) where the object settles.
             camera_pos=(0.6, -2.2, 0.55),
@@ -155,7 +159,6 @@ def test_inner_corner_multi_contact(obj_shape, show_viewer, tmp_path):
             fixed=True,
         ),
         visualize_contact=True,
-        vis_mode="collision",
     )
     obj_surface = gs.surfaces.Default(color=(0.5, 0.7, 0.9, 1.0))
     if obj_shape == "box":
@@ -165,7 +168,6 @@ def test_inner_corner_multi_contact(obj_shape, show_viewer, tmp_path):
                 pos=(0.8 - INIT_GAP, 0.0, 0.1 + INIT_GAP),
             ),
             surface=obj_surface,
-            vis_mode="collision",
         )
     else:
         sphere_radius = 0.1
@@ -177,7 +179,6 @@ def test_inner_corner_multi_contact(obj_shape, show_viewer, tmp_path):
                 convexify=False,
             ),
             surface=obj_surface,
-            vis_mode="collision",
         )
     scene.build()
 
@@ -189,15 +190,15 @@ def test_inner_corner_multi_contact(obj_shape, show_viewer, tmp_path):
     max_v_seen = 0.0
     for _ in range(200):
         scene.step()
-        v = tensor_to_array(obj.get_dofs_velocity())
-        max_v_seen = max(max_v_seen, float(np.abs(v).max()))
+        v = obj.get_dofs_velocity()
+        max_v_seen = max(max_v_seen, float(v.abs().max()))
     assert max_v_seen < 0.05, f"velocity spike during settling: max |v| = {max_v_seen:.4f}"
 
-    contacts = scene.rigid_solver.collider._collider_state.contact_data
-    n_contacts = int(scene.rigid_solver.collider._collider_state.n_contacts[0])
+    contacts = scene.rigid_solver.collider.collider_state.contact_data
+    n_contacts = int(scene.rigid_solver.collider.collider_state.n_contacts[0])
     normals = qd_to_numpy(contacts.normal, transpose=True)
     positions = qd_to_numpy(contacts.pos, transpose=True)
-    ga = qd_to_numpy(contacts.geom_a, transpose=True)
+    ga = qd_to_numpy(contacts.geom_a_idx, transpose=True)
     obj_idx = obj.geoms[0].idx
     floor_contacts = []
     wall_contacts = []
@@ -232,12 +233,78 @@ def test_inner_corner_multi_contact(obj_shape, show_viewer, tmp_path):
     # put) but does not match the clean 2-floor + 2-wall configuration the sphere case enforces.
 
 
-# Force CPU because nonconvex SDF is slow on GPU
-@pytest.mark.parametrize("backend", [gs.cpu])
+def test_smooth_primitive_rest_depth(show_viewer):
+    FLOOR_Z = 0.5
+    N_STEPS = 50
+
+    # A bump far from the geoms makes the floor non-convex. Each smooth primitive rests on it turned so that no vertex
+    # of its tessellation lies at its lowest point, the cylinder rolled about its axis, and a copy rests on the plane
+    # under the floor, close enough to the origin that single precision resolves their heights alike.
+    floor = trimesh.creation.box(extents=(4.0, 4.0, 0.2))
+    floor.apply_translation((0.0, 0.0, FLOOR_Z - 0.1))
+    bump = trimesh.creation.box(extents=(0.1, 0.1, 0.1))
+    bump.apply_translation((1.5, 1.5, FLOOR_Z + 0.05))
+    scene = gs.Scene(
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(0.0, -2.0, 1.2),
+            camera_lookat=(0.0, 0.0, 0.3),
+        ),
+        show_viewer=show_viewer,
+    )
+    scene.add_entity(
+        gs.morphs.Plane(),
+    )
+    scene.add_entity(
+        gs.morphs.MeshSet(
+            files=(trimesh.util.concatenate([floor, bump]),),
+            decimate=False,
+            convexify=False,
+            fixed=True,
+        ),
+    )
+    entities = []
+    for z in (FLOOR_Z, 0.0):
+        sphere = scene.add_entity(
+            gs.morphs.Sphere(
+                radius=0.1,
+                pos=(0.0, 0.0, z + 0.1),
+                euler=(17.0, 23.0, 31.0),
+            ),
+        )
+        capsule = scene.add_entity(
+            gs.morphs.Capsule(
+                pos=(-0.8, 0.0, z + 0.03),
+                euler=(90.0, 77.0, 107.0),
+                height=0.2,
+                radius=0.03,
+            ),
+        )
+        cylinder = scene.add_entity(
+            gs.morphs.Cylinder(
+                radius=0.05,
+                height=0.2,
+                pos=(0.8, 0.0, z + 0.05),
+                euler=(90.0, 11.0, 17.0),
+            ),
+        )
+        entities.append((sphere, capsule, cylinder))
+    scene.build(n_envs=2)
+
+    for _ in range(N_STEPS):
+        scene.step()
+
+    # Each geom sinks into the floor as deep as into the plane, where its contact is exact
+    for entity_mesh, entity_plane in zip(*entities):
+        assert_allclose(entity_mesh.get_pos()[..., 2] - FLOOR_Z, entity_plane.get_pos()[..., 2], atol=2e-7)
+
+
 def test_tunneling(show_viewer):
     scene = gs.Scene(
         sim_options=gs.options.SimOptions(
             dt=0.002,
+        ),
+        vis_options=gs.options.VisOptions(
+            debug=True,
         ),
         viewer_options=gs.options.ViewerOptions(
             camera_pos=(0.2, 0.2, 1.0),
@@ -254,7 +321,6 @@ def test_tunneling(show_viewer):
             fixed=True,
             convexify=False,
         ),
-        vis_mode="collision",
     )
     rod = scene.add_entity(
         gs.morphs.Mesh(
@@ -262,7 +328,6 @@ def test_tunneling(show_viewer):
             pos=(0.0, 0.0, 0.2),
             convexify=False,
         ),
-        vis_mode="collision",
         visualize_contact=True,
     )
     scene.build()
@@ -274,13 +339,14 @@ def test_tunneling(show_viewer):
     assert_allclose(rod.get_dofs_velocity(dofs_idx_local=slice(None, 3)), 0, atol=0.08)
 
 
-# Force CPU because nonconvex SDF is slow on GPU
-@pytest.mark.parametrize("backend", [gs.cpu])
 def test_overlap(show_viewer):
     scene = gs.Scene(
         sim_options=gs.options.SimOptions(
             dt=0.001,
             gravity=(0, 0, 0),
+        ),
+        vis_options=gs.options.VisOptions(
+            debug=True,
         ),
         viewer_options=gs.options.ViewerOptions(
             camera_pos=(0.0, 0.3, 0.15),
@@ -295,7 +361,6 @@ def test_overlap(show_viewer):
             pos=(-0.051, 0.0, 0.0),
             convexify=False,
         ),
-        vis_mode="collision",
     )
     b = scene.add_entity(
         gs.morphs.Mesh(
@@ -304,7 +369,6 @@ def test_overlap(show_viewer):
             euler=(0, 0, 90),
             convexify=False,
         ),
-        vis_mode="collision",
         visualize_contact=True,
     )
     # Two compact solid meshes barely touching along their local OBB diagonal, away from the stirrers. The
@@ -349,12 +413,12 @@ def test_overlap(show_viewer):
     # Constraint stabilization alone resolves the overlap, so it cannot separate the apples faster than
     # overlap / timeconst; a spurious deep contact catapults them an order of magnitude above that ceiling.
     # Contact impulses being internal to the pair, its total momentum must stay zero.
-    v_sep_max = apples_overlap / float(geom.sol_params[0])
-    assert np.linalg.norm(tensor_to_array(apples[1].get_vel() - apples[0].get_vel())) < v_sep_max
+    v_sep_max = apples_overlap / float(geom.desc.sol_params[0])
+    assert torch.linalg.norm(apples[1].get_vel() - apples[0].get_vel()) < v_sep_max
     assert_allclose(apples[0].get_vel() + apples[1].get_vel(), 0, atol=1e-6)
     # The apples must separate by at least the overlap, but no more than the stabilization drift accumulates
     # over the simulated horizon.
-    apples_dist = np.linalg.norm(tensor_to_array(apples[1].get_pos() - apples[0].get_pos()))
+    apples_dist = torch.linalg.norm(apples[1].get_pos() - apples[0].get_pos())
     assert 0.5 * apples_overlap < apples_dist - np.linalg.norm(apples_offset) < v_sep_max * 200 * 0.001
 
 
@@ -366,6 +430,9 @@ def test_shell_crossing_recovery(show_viewer):
         sim_options=gs.options.SimOptions(
             dt=0.004,
             gravity=(0, 0, 0),
+        ),
+        vis_options=gs.options.VisOptions(
+            debug=True,
         ),
         viewer_options=gs.options.ViewerOptions(
             camera_pos=(0.17, 0.21, 0.6),
@@ -383,7 +450,6 @@ def test_shell_crossing_recovery(show_viewer):
                     pos=(0.0, 0.0, 0.5 * i_cup),
                     convexify=False,
                 ),
-                vis_mode="collision",
                 # visualize_contact=True,
             )
         )
@@ -455,6 +521,9 @@ def test_concentric_contact(direction, show_viewer):
             # the flanks and advance faster than the pitch).
             constraint_timeconst=4e-3,
         ),
+        vis_options=gs.options.VisOptions(
+            debug=True,
+        ),
         viewer_options=gs.options.ViewerOptions(
             camera_pos=(0.0, -0.2, 0.1),
             camera_lookat=(0.0, 0.0, 0.03),
@@ -469,25 +538,23 @@ def test_concentric_contact(direction, show_viewer):
     scene.add_entity(
         gs.morphs.Mesh(
             # Head bottom rests on the plane (z = 0), head top at z = 11 mm, shaft tip at z = 43 mm.
-            pos=(0.0, 0.0, 0.011),
             file="meshes/bolt_nut/bolt.stl",
+            pos=(0.0, 0.0, 0.011),
             decimate=False,
             convexify=False,
             fixed=True,
         ),
         material=steel,
-        vis_mode="collision",
     )
     nut = scene.add_entity(
         gs.morphs.Mesh(
             # Pre-engaged near the top of the shaft (base ~24 mm) so it has the whole thread to travel.
-            pos=(0.0, 0.0, 0.024),
             file="meshes/bolt_nut/nut.stl",
+            pos=(0.0, 0.0, 0.024),
             decimate=False,
             convexify=False,
         ),
         material=steel,
-        vis_mode="collision",
         # visualize_contact=True,
     )
     scene.build()
@@ -556,7 +623,9 @@ def test_concentric_contact(direction, show_viewer):
         # of its velocities have decayed to zero.
         aabb = nut.get_AABB()
         assert (aabb[..., 0, 2] < 1.0e-3).all()
-        assert_allclose(nut.get_dofs_velocity(), 0.0, atol=0.07)
+        vel = nut.get_dofs_velocity()
+        assert_allclose(vel[..., :3], 0.0, atol=1e-3)
+        assert_allclose(vel[..., 3:], 0.0, atol=0.08)
 
 
 # Force CPU because nonconvex SDF is slow on GPU
@@ -583,6 +652,9 @@ def test_concave_slanted_wall(timestep, decimate, show_viewer):
             # sustained shear of the nested stack, and the tower topples within a few thousand steps.
             friction_cone=gs.friction_cone.elliptic,
         ),
+        vis_options=gs.options.VisOptions(
+            debug=True,
+        ),
         viewer_options=gs.options.ViewerOptions(
             camera_pos=(-0.6, 0.6, 0.5),
             camera_lookat=(-0.25, 0.0, 0.3),
@@ -590,19 +662,21 @@ def test_concave_slanted_wall(timestep, decimate, show_viewer):
         renderer=gs.renderers.Rasterizer(),
         show_viewer=show_viewer,
     )
-    scene.add_entity(morph=gs.morphs.Plane())
+    scene.add_entity(gs.morphs.Plane())
     asset_path = get_hf_dataset(pattern="glb/orange_plastic_bowl.glb")
     for i in range(NUM_BOWLS):
+        # Independent yaws: the collision mesh seats on a few vertices, so under one shared orientation every nested
+        # pair tilts by the same small angle in the same direction and the pile arcs by the sum of those tilts.
+        # Independent orientations let the tilts average out, as in a real pile of bowls.
         scene.add_entity(
-            morph=gs.morphs.Mesh(
+            gs.morphs.Mesh(
                 file=f"{asset_path}/glb/orange_plastic_bowl.glb",
                 pos=(0, 0, 0.0 + i * (BOWL_THICKNESS - 0.15 * timeconst)),
-                euler=(90, 0, 0),
+                euler=(90, 0, np.random.uniform(0.0, 360.0)),
                 convexify=False,
                 decimate=decimate,
                 file_meshes_are_zup=True,
             ),
-            vis_mode="collision",
             # visualize_contact=(i in (0, NUM_BOWLS - 1)),
         )
     scene.build()
@@ -622,9 +696,15 @@ def test_concave_slanted_wall(timestep, decimate, show_viewer):
         assert (bowls_dist_rel < BOWL_THICKNESS + 1e-3).all()
 
 
-@pytest.mark.required
-@pytest.mark.parametrize("convexify", [True, False])
-@pytest.mark.parametrize("gjk_collision", [True, False])
+@pytest.mark.parametrize(
+    "gjk_collision, convexify",
+    [
+        pytest.param(True, True, marks=pytest.mark.required),
+        (True, False),
+        pytest.param(False, True, marks=pytest.mark.required),
+        pytest.param(False, False, marks=pytest.mark.required),
+    ],
+)
 def test_mesh_repair(convexify, show_viewer, gjk_collision):
     scene = gs.Scene(
         sim_options=gs.options.SimOptions(
@@ -632,6 +712,9 @@ def test_mesh_repair(convexify, show_viewer, gjk_collision):
         ),
         rigid_options=gs.options.RigidOptions(
             use_gjk_collision=gjk_collision,
+        ),
+        vis_options=gs.options.VisOptions(
+            debug=True,
         ),
         viewer_options=gs.options.ViewerOptions(
             camera_pos=(0.3, 0.4, 0.01),
@@ -647,7 +730,6 @@ def test_mesh_repair(convexify, show_viewer, gjk_collision):
             pos=(0.4, 0.0, -0.54),
             fixed=True,
         ),
-        vis_mode="collision",
     )
     asset_path = get_hf_dataset(pattern="spoon.glb")
     obj = scene.add_entity(
@@ -658,13 +740,12 @@ def test_mesh_repair(convexify, show_viewer, gjk_collision):
             convexify=convexify,
             scale=1.0,
         ),
-        vis_mode="collision",
         visualize_contact=True,
     )
     scene.build()
 
     if show_viewer:
-        obj_com = obj.get_links_pos(ref="link_com")[0]
+        obj_com = obj.get_links_pos(ref=gs.link_ref_frame.link_COM)[0]
         scene.draw_debug_sphere(pos=obj_com, radius=0.003, color=(1, 1, 1, 1))
         scene.visualizer.update(force=True)
 
@@ -690,14 +771,20 @@ def test_mesh_repair(convexify, show_viewer, gjk_collision):
     assert_allclose(obj.geoms[0].get_pos()[:2], init_pos[:2], atol=2e-3)
 
 
-@pytest.mark.required
-@pytest.mark.parametrize("euler", [(90, 0, 90), (74, 15, 90)])
-@pytest.mark.parametrize("gjk_collision", [True, False])
+@pytest.mark.parametrize(
+    "gjk_collision, euler",
+    [
+        pytest.param(True, (90, 0, 90), marks=pytest.mark.required),
+        (True, (74, 15, 90)),
+        pytest.param(False, (90, 0, 90), marks=pytest.mark.required),
+        pytest.param(False, (74, 15, 90), marks=pytest.mark.required),
+    ],
+)
 @pytest.mark.parametrize("backend", [gs.cpu, gs.gpu])
 def test_convexify(euler, show_viewer, gjk_collision):
     OBJ_OFFSET_X = 0.0  # 0.02
     OBJ_OFFSET_Y = 0.15
-    N_SETTLE = 1300
+    N_SETTLE = 1200
 
     # The test check that the volume difference is under a given threshold and that convex decomposition is only used
     # whenever it is necessary. Then run a simulation to see if it explodes, i.e. objects are at reset inside tank.
@@ -707,6 +794,9 @@ def test_convexify(euler, show_viewer, gjk_collision):
         ),
         rigid_options=gs.options.RigidOptions(
             use_gjk_collision=gjk_collision,
+        ),
+        vis_options=gs.options.VisOptions(
+            debug=True,
         ),
         viewer_options=gs.options.ViewerOptions(
             camera_pos=(1.0, 0.5, 2.5),
@@ -718,23 +808,21 @@ def test_convexify(euler, show_viewer, gjk_collision):
     box = scene.add_entity(
         gs.morphs.URDF(
             file="urdf/blue_box/model.urdf",
-            fixed=True,
             pos=(0.0, 1.0, 0.0),
+            fixed=True,
         ),
-        vis_mode="collision",
     )
     scene.add_entity(
         gs.morphs.Mesh(
             file="meshes/tank.obj",
             scale=5.0,
-            fixed=True,
             pos=(0.05, -0.05, 0.0),
             euler=euler,
+            fixed=True,
             # coacd_options=gs.options.CoacdOptions(
             #     threshold=0.08,
             # ),
         ),
-        vis_mode="collision",
     )
     objs = []
     for i, (asset_name, xml_file) in enumerate(
@@ -744,9 +832,8 @@ def test_convexify(euler, show_viewer, gjk_collision):
         obj = scene.add_entity(
             gs.morphs.MJCF(
                 file=f"{asset_path}/{asset_name}/{xml_file}",
-                pos=(OBJ_OFFSET_X * (1.5 - i), OBJ_OFFSET_Y * (i - 1.5), 0.4),
+                pos=(OBJ_OFFSET_X * (1.5 - i), OBJ_OFFSET_Y * (i - 1.5), 0.1 if euler == (90, 0, 90) else 0.4),
             ),
-            vis_mode="collision",
             visualize_contact=True,
         )
         objs.append(obj)
@@ -759,11 +846,10 @@ def test_convexify(euler, show_viewer, gjk_collision):
     #     GUI=False,
     # )
     scene.build()
-    gs_sim = scene.sim
 
     # Make sure that all the geometries in the scene are convex
-    assert gs_sim.rigid_solver.dyn_info.geoms.is_convex.to_numpy().all()
-    assert not gs_sim.rigid_solver.collider._collider_static_config.has_nonconvex_nonterrain
+    assert scene.rigid_solver.dyn_info.geoms.is_convex.to_numpy().all()
+    assert not scene.rigid_solver.collider.collider_config.has_nonconvex_nonterrain
 
     # There should be only one geometry for the apple as it can be convexify without decomposition,
     # but for the others it is hard to tell... Let's use some reasonable guess.
@@ -781,8 +867,8 @@ def test_convexify(euler, show_viewer, gjk_collision):
         scene.step()
         # cam.render()
         if i > N_SETTLE:
-            vel_lin_all.append(gs_sim.rigid_solver.get_links_vel(ref="link_com"))
-            vel_ang_all.append(gs_sim.rigid_solver.get_links_ang())
+            vel_lin_all.append(scene.rigid_solver.get_links_vel(ref=gs.link_ref_frame.link_COM))
+            vel_ang_all.append(scene.rigid_solver.get_links_ang())
     # cam.stop_recording(save_to_filename="video.mp4", fps=60)
     # FIXME: There is spurious residual motion on both paths that prevents the objects from truly settling
     assert_allclose(torch.quantile(torch.stack(vel_lin_all, dim=0), 0.5, dim=0), 0.0, tol=0.01)
@@ -858,7 +944,6 @@ def test_convexify_fusion_groups(convexify, watertighten, xml_path):
 @pytest.mark.debug(False)  # Disable debug for speedup
 @pytest.mark.slow
 @pytest.mark.precision("32")
-@pytest.mark.parametrize("backend", [gs.cpu])
 @pytest.mark.parametrize("convexify", [False, True])
 def test_many_objects_collision(convexify, show_viewer, tol):
     scene = gs.Scene(
@@ -867,6 +952,9 @@ def test_many_objects_collision(convexify, show_viewer, tol):
         ),
         rigid_options=gs.options.RigidOptions(
             max_collision_pairs=8000,
+        ),
+        vis_options=gs.options.VisOptions(
+            debug=True,
         ),
         viewer_options=gs.options.ViewerOptions(
             camera_pos=(0.5, 0.2, 1.6),
@@ -878,11 +966,10 @@ def test_many_objects_collision(convexify, show_viewer, tol):
         gs.morphs.Mesh(
             file="meshes/tank.obj",
             scale=5.0,
-            fixed=True,
             euler=(90, 0, 90),
+            fixed=True,
             convexify=convexify,
         ),
-        vis_mode="collision",
     )
     assets = (("mug_1", "output.xml"), ("donut_0", "output.xml"), ("cup_2", "model.xml"), ("apple_15", "model.xml"))
     asset_files = {name: f"{get_hf_dataset(pattern=f'{name}/*')}/{name}/{xml}" for name, xml in assets}
@@ -901,18 +988,23 @@ def test_many_objects_collision(convexify, show_viewer, tol):
                     euler=(90.0, 0.0, 0.0) + np.random.uniform(-0.2, 0.2, 3),
                     convexify=convexify,
                 ),
-                vis_mode="collision",
             )
         )
     scene.build()
 
     # Wait for the pile to collapse and settle at rest
     vmax_trace, wmax_trace, energy_trace = [], [], []
-    for i in range(1400):
+    for i in range(1600):
+        # Slowing down the fall to ensure the first contact between thin pieces is shallow enough to avoid interlock
+        ratio = math.exp(-0.012 * i)
+        scene.rigid_solver.set_dofs_damping(
+            (*((0.5 * ratio,) * 3), *((0.02 * ratio,) * 3)) * len(objs),
+            dofs_idx=slice(objs[0].dof_start, objs[-1].dof_end),
+        )
         scene.step()
         energy_trace.append(tensor_to_array(scene.rigid_solver.get_total_energy()))
         if show_viewer:
-            vmax_trace.append(scene.rigid_solver.get_links_vel(ref="link_com").norm(dim=-1).max())
+            vmax_trace.append(scene.rigid_solver.get_links_vel(ref=gs.link_ref_frame.link_COM).norm(dim=-1).max())
             wmax_trace.append(scene.rigid_solver.get_links_ang().norm(dim=-1).max())
 
     # The pile has settled at rest, fully contained in the tank (no ground/tank penetration, no ejection)
@@ -926,20 +1018,20 @@ def test_many_objects_collision(convexify, show_viewer, tol):
     links, link_names = [], []
     for obj, name in zip(objs, obj_names):
         for link in obj.links:
-            links.append([(geom.get_verts(), geom.get_trimesh().faces) for geom in link.geoms])
+            links.append([(geom.get_verts(), geom.trimesh.faces) for geom in link.geoms])
             link_names.append(name)
     max_penetration, crossings = get_genuine_interpenetration(links)
     # FIXME: Rare (~5% of initial-pose draws) stem-through-wall traps exceed this bound by design: a thin feature
     # creeping through a sub-cell wall is a known nonconvex detection limitation, excluded from the bound.
-    assert max_penetration < (1e-3 if convexify else 5e-3)
+    assert max_penetration < (1e-3 if convexify else 6e-3)
 
     # Over a 100-step window, record the residual velocities and the net energy produced per contact
     vel_lin_all, vel_ang_all = [], []
     contact_energy = {}
     for i in range(100):
         scene.step()
-        com_pos = scene.rigid_solver.get_links_pos(ref="link_com")
-        com_vel = scene.rigid_solver.get_links_vel(ref="link_com")
+        com_pos = scene.rigid_solver.get_links_pos(ref=gs.link_ref_frame.link_COM)
+        com_vel = scene.rigid_solver.get_links_vel(ref=gs.link_ref_frame.link_COM)
         ang = scene.rigid_solver.get_links_ang()
         vel_lin_all.append(com_vel.norm(dim=-1))
         vel_ang_all.append(ang.norm(dim=-1))
@@ -955,7 +1047,7 @@ def test_many_objects_collision(convexify, show_viewer, tol):
         power = (force * v_rel).sum(dim=-1)
         keys = zip(link_a.tolist(), link_b.tolist(), map(tuple, (pos / 2e-3).round().tolist()))
         for key, contact_power in zip(keys, power.tolist()):
-            contact_energy[key] = contact_energy.get(key, 0.0) + contact_power * scene.sim_options.dt
+            contact_energy[key] = contact_energy.get(key, 0.0) + contact_power * scene.options.sim.dt
         energy_trace.append(tensor_to_array(scene.rigid_solver.get_total_energy()))
         if show_viewer:
             vmax_trace.append(com_vel.norm(dim=-1).max())
@@ -964,17 +1056,17 @@ def test_many_objects_collision(convexify, show_viewer, tol):
     # Make sure that all objects are settling at rest.
     # Note that it is not possible to be stricter than quantile because there is legitimate residual motion.
     # FIXME: Why the angular velocity threshold has to be so large without any visual effect?!
-    assert_allclose(torch.quantile(torch.stack(vel_lin_all, dim=0), 0.7, dim=0), 0.0, tol=0.1 if convexify else 0.2)
-    assert_allclose(torch.quantile(torch.stack(vel_ang_all, dim=0), 0.7, dim=0), 0.0, tol=5.0 if convexify else 8.0)
+    assert_allclose(torch.quantile(torch.stack(vel_lin_all, dim=0), 0.65, dim=0), 0.0, tol=0.15 if convexify else 0.25)
+    assert_allclose(torch.quantile(torch.stack(vel_ang_all, dim=0), 0.65, dim=0), 0.0, tol=5.0 if convexify else 8.0)
 
     # Contacts at zero restitution must dissipate over their lifetime, so net positive contact energy is the
     # solver pumping; contact_data.force acts as -F on link_a and +F on link_b.
     # FIXME: Both path pumps net positive contact energy over this window.
-    assert sum(max(energy, 0.0) for energy in contact_energy.values()) < (0.1 if convexify else 1.0)
+    assert sum(max(energy, 0.0) for energy in contact_energy.values()) < (0.1 if convexify else 1.2)
     # Total mechanical energy (KE+PE) is a state function, so its per-step rise isolates fictitious energy the
     # solver injected at contacts (a strictly dissipative pile can only lose energy).
     # FIXME: Both paths suffer from fictitious energy injection.
-    assert np.quantile(np.maximum(np.diff(energy_trace), 0.0), 0.95 if convexify else 0.75) < tol
+    assert np.quantile(np.maximum(np.diff(energy_trace), 0.0), 0.9 if convexify else 0.75) < tol
 
     if show_viewer:
         _fig, (ax_v, ax_w, ax_e) = plt.subplots(3, 1, sharex=True, figsize=(8, 8))

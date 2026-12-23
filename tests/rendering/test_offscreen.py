@@ -16,8 +16,9 @@ from genesis.utils.misc import tensor_to_array
 from genesis.utils.video_encoder import VideoEncoder
 
 from ..conftest import IS_INTERACTIVE_VIEWER_AVAILABLE, SKIP_NO_VIEWER
-from ..utils import assert_allclose, assert_equal, assert_pixel_match, rgb_array_to_png_bytes
-from .conftest import RENDERER_TYPE
+from ..utils.assertions import assert_allclose, assert_equal, assert_pixel_match, rgb_array_to_png_bytes
+from ..utils.misc import get_masks_mean_color, get_shown_color
+from .conftest import RENDERER_TYPE, build_planes_scene
 
 
 @pytest.mark.required
@@ -56,10 +57,16 @@ def test_render_api(show_viewer, renderer_type, renderer):
             intensity=0.5,
         )
     scene.add_entity(
-        morph=gs.morphs.Sphere(
-            pos=(0.0, 0.0, 0.0),
+        gs.morphs.Sphere(
             radius=1.0,
+            pos=(0.0, 0.0, 0.0),
             fixed=True,
+        ),
+    )
+    box = scene.add_entity(
+        gs.morphs.Box(
+            size=(0.5, 0.5, 0.5),
+            pos=(2.0, 0.0, 0.0),
         ),
     )
     camera = scene.add_camera(
@@ -83,22 +90,30 @@ def test_render_api(show_viewer, renderer_type, renderer):
         if normal:
             normal_arrs.append(tensor_to_array(normal_arr).astype(np.float32))
 
-    try:
-        assert_allclose(np.diff(rgb_arrs, axis=0), 0.0, tol=gs.EPS)
-        assert_allclose(np.diff(seg_arrs, axis=0), 0.0, tol=gs.EPS)
-        assert_allclose(np.diff(normal_arrs, axis=0), 0.0, tol=gs.EPS)
+    assert_equal(np.diff(rgb_arrs, axis=0), 0.0)
+    assert_equal(np.diff(seg_arrs, axis=0), 0.0)
+    assert_equal(np.diff(normal_arrs, axis=0), 0.0)
+    assert_equal(np.diff(depth_arrs, axis=0), 0.0)
 
-        # Depth is not matching at machine-precision because of MSAA being disabled for depth-only
-        msaa_mask = [0, 1, 2, 4, 5, 6] if renderer_type == RENDERER_TYPE.RASTERIZER else slice(None)
-        assert_allclose(np.diff(depth_arrs, axis=0)[msaa_mask], 0.0, tol=gs.EPS)
-    except AssertionError:
-        if sys.platform == "darwin" and scene.visualizer.is_software:
-            pytest.xfail("Flaky on MacOS with Apple Software Renderer.")
-        raise
+    if IS_BATCHRENDER:
+        # An output already rendered in the step comes back along with one rendered for the first time
+        rgb_arr, *_ = camera.render(rgb=True)
+        rgb_arr_cached, *_ = camera.render(rgb=True, depth=True)
+        assert_equal(rgb_arr_cached, rgb_arr)
+
+    if renderer_type == RENDERER_TYPE.RASTERIZER:
+        # An entity whose pose blew up stays drawn where it last was, and follows its pose again once it is valid. A
+        # setter reaches the next render without a step.
+        box.set_pos((float("nan"), 0.0, 0.0))
+        rgb_frozen, *_ = camera.render(rgb=True)
+        assert_equal(rgb_frozen, rgb_arrs[0])
+        box.set_pos((-2.0, 0.0, 0.0))
+        rgb_moved, *_ = camera.render(rgb=True)
+        assert (rgb_moved != rgb_frozen).any()
 
 
 @pytest.mark.required
-def test_emissive_composites_over_base_color_without_double_counting(base_plus_emissive_glb, show_viewer, renderer):
+def test_emissive_composites(base_plus_emissive_glb, show_viewer, renderer):
     # The rasterizer must composite emissive on top of the base color under flat ambient light, checked on one scene
     # whose entities are separated by segmentation:
     #  - image_quad: a rigid GLB pairing a red base atlas with a blue emissive atlas keeps red dominant (the base is
@@ -112,17 +127,16 @@ def test_emissive_composites_over_base_color_without_double_counting(base_plus_e
         sim_options=gs.options.SimOptions(
             dt=1e-3,
         ),
-        fem_options=gs.options.FEMOptions(),
         vis_options=gs.options.VisOptions(
-            ambient_light=(1.0, 1.0, 1.0),
             shadow=False,
+            ambient_light=(1.0, 1.0, 1.0),
         ),
         renderer=renderer,
         show_viewer=show_viewer,
         show_FPS=False,
     )
     image_quad = scene.add_entity(
-        morph=gs.morphs.Mesh(
+        gs.morphs.Mesh(
             file=base_plus_emissive_glb,
             pos=(-4.5, 0.0, 0.0),
             fixed=True,
@@ -136,7 +150,9 @@ def test_emissive_composites_over_base_color_without_double_counting(base_plus_e
             pos=(-1.5, 0.0, 0.0),
             fixed=True,
         ),
-        surface=gs.surfaces.BSDF(color=(0.0, 0.6, 0.0)),
+        surface=gs.surfaces.BSDF(
+            color=(0.0, 0.6, 0.0),
+        ),
     )
     emissive_green = scene.add_entity(
         morph=gs.morphs.Box(
@@ -144,7 +160,10 @@ def test_emissive_composites_over_base_color_without_double_counting(base_plus_e
             pos=(1.5, 0.0, 0.0),
             fixed=True,
         ),
-        surface=gs.surfaces.BSDF(color=(0.0, 0.0, 0.0), emissive=(0.0, 0.6, 0.0)),
+        surface=gs.surfaces.BSDF(
+            color=(0.0, 0.0, 0.0),
+            emissive=(0.0, 0.6, 0.0),
+        ),
     )
     fem_quad = scene.add_entity(
         morph=gs.morphs.Box(
@@ -152,7 +171,10 @@ def test_emissive_composites_over_base_color_without_double_counting(base_plus_e
             pos=(4.5, 0.0, 0.0),
         ),
         material=gs.materials.FEM.Elastic(),
-        surface=gs.surfaces.BSDF(color=(0.9, 0.0, 0.0), emissive=(0.0, 0.0, 0.6)),
+        surface=gs.surfaces.BSDF(
+            color=(0.9, 0.0, 0.0),
+            emissive=(0.0, 0.0, 0.6),
+        ),
     )
     camera = scene.add_camera(
         pos=(0.0, 0.0, 16.0),
@@ -179,14 +201,465 @@ def test_emissive_composites_over_base_color_without_double_counting(base_plus_e
 
 
 @pytest.mark.required
+def test_dynamic_texture(base_plus_emissive_glb, translucent_box_obj, show_viewer, png_snapshot):
+    RED = (1.0, 0.0, 0.0)
+    GREEN = (0.0, 1.0, 0.0)
+    BLUE = (0.0, 0.0, 1.0)
+    YELLOW = (1.0, 1.0, 0.0)
+    MAGENTA = (1.0, 0.0, 1.0)
+
+    # A screen switching between named variants, a label showing the texture of its asset or an image per environment,
+    # a lamp drawing an emission over its dark red base color, and a plane showing the texture of its asset. The static
+    # surfaces after them are the references a dynamic texture renders as: the lamp under a green emission, then black
+    # and white.
+    scene, (screen, label, lamp, reference, lamp_static, plane_black, plane_white), camera = build_planes_scene(
+        (
+            gs.surfaces.Emission(
+                emissive_texture=gs.textures.DynamicTexture(
+                    resolution=(16, 16),
+                    variants={
+                        "blue": gs.textures.ColorTexture(
+                            color=BLUE,
+                        ),
+                        "red": gs.textures.ColorTexture(
+                            color=RED,
+                        ),
+                    },
+                ),
+            ),
+            gs.surfaces.Rough(
+                diffuse_texture=gs.textures.DynamicTexture(
+                    resolution=(8, 8),
+                    is_batched=True,
+                ),
+            ),
+            gs.surfaces.Default(
+                color=(0.3, 0.0, 0.0),
+                emissive_texture=gs.textures.DynamicTexture(
+                    resolution=(16, 16),
+                    variants=(
+                        gs.textures.ColorTexture(
+                            color=MAGENTA,
+                        ),
+                        gs.textures.ImageTexture(
+                            image_array=np.full((1, 1, 3), (0, 128, 0), dtype=np.uint8),
+                        ),
+                    ),
+                    is_batched=True,
+                ),
+            ),
+            gs.surfaces.Rough(),
+            gs.surfaces.Default(
+                color=(0.3, 0.0, 0.0),
+                emissive=GREEN,
+            ),
+            gs.surfaces.Rough(
+                color=(0.0, 0.0, 0.0),
+            ),
+            gs.surfaces.Rough(
+                color=(1.0, 1.0, 1.0),
+            ),
+        ),
+        plane_size=(1.0, 1.0),
+        camera_pos=(0.0, 0.0, 4.0),
+        camera_res=(256, 64),
+        split_envs=True,
+        show_viewer=show_viewer,
+    )
+    # An asset giving a color and an emission, out of view, on a surface drawing its color in the emissive map
+    glow = scene.add_entity(
+        morph=gs.morphs.Mesh(
+            file=base_plus_emissive_glb,
+            pos=(0.0, 20.0, 0.0),
+            fixed=True,
+        ),
+        surface=gs.surfaces.Emission(
+            emissive_texture=gs.textures.DynamicTexture(
+                resolution=(4, 4),
+            ),
+        ),
+    )
+    # An asset whose texture is translucent, out of view
+    translucent_box = scene.add_entity(
+        morph=gs.morphs.Mesh(
+            file=translucent_box_obj,
+            pos=(0.0, 40.0, 0.0),
+            fixed=True,
+        ),
+        surface=gs.surfaces.Default(
+            diffuse_texture=gs.textures.DynamicTexture(
+                resolution=(4, 4),
+            ),
+        ),
+    )
+    # The camera sensor renders through a rasterizer of its own, which reads the dynamic textures apart from the camera
+    sensor = scene.add_sensor(
+        RasterizerCameraOptions(
+            res=(256, 64),
+            pos=(0.0, 0.0, 4.0),
+            lookat=(0.0, 0.0, 0.0),
+            fov=40.0,
+        )
+    )
+    scene.build(n_envs=2)
+
+    rgb, _, segmentation, _ = camera.render(rgb=True, segmentation=True)
+    planes = (screen, label, lamp, reference, lamp_static, plane_black, plane_white)
+    masks = segmentation[:, None] == np.array([plane.idx + 1 for plane in planes])[:, None, None]
+
+    # The variants at build: the first color of the screen, the asset texture of the label, which matches the reference
+    # plane, and the magenta emission of the lamp.
+    colors = get_masks_mean_color(rgb, masks)
+    assert_equal(get_shown_color(colors[:, [0, 2]], colors[:, None, 5], colors[:, None, 6]), [BLUE, MAGENTA])
+    assert_allclose(colors[:, 1], colors[:, 3], atol=10.0)
+    lamp_initial = colors[:, 2]
+    # A variant left to None shows the texture the asset gives, its opacity included
+    assert_equal(translucent_box.get_texture()[..., 0, 0, :], (255, 0, 0, 128))
+    # A variant left to None shows the color the asset gives, red, over its emission
+    glow_variant = glow.get_texture()
+    assert (glow_variant[..., 0] > 0.5).all() and (glow_variant[..., 1:3] < 0.1).all()
+
+    # A variant shown by name in one environment, one image per environment written into the batched variant, and a
+    # color shared by every one. The images as drawn are those of the shown variant, in the format of the map.
+    screen.set_texture(envs_idx=1, variant="red")
+    label.set_texture([GREEN, YELLOW])
+    lamp.set_texture(gs.textures.ColorTexture(color=GREEN))
+    assert_equal(screen.get_texture()[:, 4, 4], [BLUE, RED])
+    assert_equal(label.get_texture(envs_idx=1)[:, 4, 4], (255, 255, 0, 255))
+    # The camera shows the changes at its next render, while the sensor renders them at the next step. The lamp renders
+    # as a static surface of the same base color and emission.
+    rgb_switched = camera.render(rgb=True)[0]
+    for frame in rgb_switched:
+        assert rgb_array_to_png_bytes(frame) == png_snapshot
+    scene.step()
+    for rgb in (rgb_switched, tensor_to_array(sensor.read().rgb)):
+        colors = get_masks_mean_color(rgb, masks)
+        colors_shown = get_shown_color(colors[:, :2], colors[:, None, 5], colors[:, None, 6])
+        assert_equal(colors_shown, [[BLUE, GREEN], [RED, YELLOW]])
+        assert_allclose(colors[:, 2], colors[:, 4], atol=10.0)
+        # The lamp keeps the red of its dark red base under the green emission, which lights it as much as white
+        assert (colors[:, 2, 0] > colors[:, 5, 0] + 20.0).all() and (colors[:, 2, 1] > colors[:, 6, 1] - 20.0).all()
+
+    # The emissive map holds linear values: an sRGB image variant shows as its decoded value written as pixels
+    lamp.set_texture(variant=1)
+    colors_variant = get_masks_mean_color(camera.render(rgb=True)[0], masks)
+    lamp.set_texture((0.0, ((128 / 255 + 0.055) / 1.055) ** 2.4, 0.0))
+    colors_drawn = get_masks_mean_color(camera.render(rgb=True)[0], masks)
+    assert_equal(colors_variant[:, 2], colors_drawn[:, 2])
+
+    # A reset of one environment shows the first variants there again, the asset texture of the plane, and a reset of
+    # the scene does so in every environment.
+    scene.reset(envs_idx=1)
+    colors = get_masks_mean_color(camera.render(rgb=True)[0], masks)
+    assert_equal(get_shown_color(colors[0, 1], colors[0, 5], colors[0, 6]), GREEN)
+    assert_allclose(colors[1, 1], colors[1, 3], atol=10.0)
+    scene.reset()
+    colors = get_masks_mean_color(camera.render(rgb=True)[0], masks)
+    assert_equal(get_shown_color(colors[:, 0], colors[:, 5], colors[:, 6]), BLUE)
+    assert_allclose(colors[:, 1], colors[:, 3], atol=10.0)
+    assert_equal(colors[:, 2], lamp_initial)
+
+    # Two writes into different environments between renders both show
+    label.set_texture(RED, envs_idx=0)
+    label.set_texture(BLUE, envs_idx=1)
+    colors = get_masks_mean_color(camera.render(rgb=True)[0], masks)
+    assert_equal(get_shown_color(colors[:, 1], colors[:, 5], colors[:, 6]), [RED, BLUE])
+
+
+@pytest.mark.required
+@pytest.mark.parametrize("n_envs", [0, 2])
+def test_dynamic_texture_side_by_side_envs(n_envs, translucent_box_obj, show_viewer):
+    RED = (1.0, 0.0, 0.0)
+    GREEN = (0.0, 1.0, 0.0)
+    BLUE = (0.0, 0.0, 1.0)
+    YELLOW = (1.0, 1.0, 0.0)
+    MAGENTA = (1.0, 0.0, 1.0)
+
+    # Drawing every environment in one pass needs 'split_envs' off, while the images of each environment apart need it
+    # on, and the option holds for a whole scene. The black and white planes are the references of the colors shown.
+    scene, (screen, tile, lamp, plane_black, plane_white), camera = build_planes_scene(
+        (
+            gs.surfaces.Emission(
+                emissive_texture=gs.textures.DynamicTexture(
+                    resolution=(4, 4),
+                    variants=(
+                        gs.textures.ColorTexture(
+                            color=RED,
+                        ),
+                        gs.textures.ColorTexture(
+                            color=BLUE,
+                        ),
+                        gs.textures.ColorTexture(
+                            color=(0.5, 0.5, 0.5),
+                        ),
+                    ),
+                    is_batched=True,
+                ),
+            ),
+            gs.surfaces.Emission(
+                emissive_texture=gs.textures.DynamicTexture(
+                    resolution=(1, 1),
+                    is_batched=True,
+                ),
+            ),
+            gs.surfaces.Default(
+                color=(0.0, 0.0, 0.0),
+                emissive_texture=gs.textures.DynamicTexture(
+                    resolution=(1, 1),
+                    variants=(
+                        gs.textures.ColorTexture(
+                            color=(0.0, 0.0, 0.0),
+                        ),
+                    ),
+                    is_batched=True,
+                ),
+            ),
+            gs.surfaces.Rough(
+                color=(0.0, 0.0, 0.0),
+            ),
+            gs.surfaces.Rough(
+                color=(1.0, 1.0, 1.0),
+            ),
+        ),
+        plane_size=(0.4, 1.0),
+        camera_pos=(0.0, 0.75, 4.0),
+        camera_res=(128, 128),
+        split_envs=False,
+        show_viewer=show_viewer,
+    )
+    # The black and white boxes beside the deformable entities are the references of the colors they show. They come
+    # before the deformable entities, whose segmentation indices follow those of every rigid link.
+    box_black, box_white = (
+        scene.add_entity(
+            morph=gs.morphs.Box(
+                size=(0.4, 0.4, 0.4),
+                pos=(box_x, 0.0, 0.3),
+                fixed=True,
+            ),
+            surface=gs.surfaces.Rough(
+                color=box_color,
+            ),
+        )
+        for box_x, box_color in ((4.5, (0.0, 0.0, 0.0)), (6.5, (1.0, 1.0, 1.0)))
+    )
+    # The deformable entities show a dynamic texture too, out of the view of the first camera
+    deformable_surface = gs.surfaces.Emission(
+        emissive_texture=gs.textures.DynamicTexture(
+            resolution=(1, 1),
+            variants=(
+                gs.textures.ColorTexture(
+                    color=RED,
+                ),
+                gs.textures.ColorTexture(
+                    color=BLUE,
+                ),
+            ),
+        ),
+    )
+    block = scene.add_entity(
+        morph=gs.morphs.Mesh(
+            file=translucent_box_obj,
+            pos=(5.0, 0.0, 0.3),
+        ),
+        material=gs.materials.FEM.Elastic(),
+        surface=deformable_surface,
+    )
+    cube = scene.add_entity(
+        morph=gs.morphs.Mesh(
+            file=translucent_box_obj,
+            pos=(6.0, 0.0, 0.3),
+        ),
+        material=gs.materials.PBD.Elastic(),
+        surface=deformable_surface,
+    )
+    deformable_camera = scene.add_camera(
+        pos=(5.5, 0.75, 4.0),
+        lookat=(5.5, 0.75, 0.0),
+        res=(128, 128),
+        fov=40.0,
+    )
+    scene.build(n_envs=n_envs, env_spacing=(0.0, 1.5))
+    (vgeom,) = screen.vgeoms
+    n_envs_ = max(n_envs, 1)
+
+    # One image holds every environment, environment 0 in the bottom half and environment 1 in the top half
+    envs_rows_mask = (np.arange(128) >= 64) == (np.arange(n_envs_) == 0)[:, None]
+    _, _, segmentation, _ = camera.render(rgb=False, segmentation=True)
+    entities_seg_idx = np.array([entity.idx + 1 for entity in (screen, tile, lamp, plane_black, plane_white)])
+    masks = (segmentation == entities_seg_idx[:, None, None]) & envs_rows_mask[:, None, :, None]
+
+    # The batched variant shows its own image in each environment, as the color of the surface, which the emission
+    # stands for over a black base color. Each image is one pixel wide, so its rows are no multiple of 4 bytes.
+    tile.set_texture([GREEN, MAGENTA][:n_envs_])
+    lamp.set_texture([GREEN, BLUE][:n_envs_])
+    colors = get_masks_mean_color(camera.render(rgb=True)[0], masks)
+    colors_shown = get_shown_color(colors, colors[:, None, 3], colors[:, None, 4])
+    assert_equal(colors_shown[:, 1], [GREEN, MAGENTA][:n_envs_])
+    assert_equal(colors_shown[:, 2], [GREEN, BLUE][:n_envs_])
+
+    # A variant per environment, then an image per environment, then a variant beside an image, then an image written
+    # in the last environment alone, which leaves the image of the others as it was. A color the surface draws as its
+    # base color is sRGB, as for a static color, held linear in the emissive map.
+    vgeom.set_texture(variant=2)
+    # The emissive map holds float16 values, rounded to a relative 2^-11
+    assert_allclose(vgeom.get_texture()[..., 0, 0, :3], ((0.5 + 0.055) / 1.055) ** 2.4, rtol=5e-4)
+    vgeom.set_texture(variant=[0, 1][:n_envs_])
+    assert_equal(vgeom.get_texture()[..., 0, 0, :], [RED, BLUE][:n_envs_])
+    colors = get_masks_mean_color(camera.render(rgb=True)[0], masks)
+    assert_equal(get_shown_color(colors[:, 0], colors[:, 3], colors[:, 4]), [RED, BLUE][:n_envs_])
+    vgeom.set_texture([GREEN, YELLOW][:n_envs_])
+    colors = get_masks_mean_color(camera.render(rgb=True)[0], masks)
+    assert_equal(get_shown_color(colors[:, 0], colors[:, 3], colors[:, 4]), [GREEN, YELLOW][:n_envs_])
+    last_env_idx = n_envs_ - 1 if n_envs > 0 else None
+    vgeom.set_texture(envs_idx=last_env_idx, variant=0)
+    colors = get_masks_mean_color(camera.render(rgb=True)[0], masks)
+    assert_equal(get_shown_color(colors[:, 0], colors[:, 3], colors[:, 4]), [GREEN, RED][-n_envs_:])
+    vgeom.set_texture(BLUE, envs_idx=last_env_idx)
+    colors = get_masks_mean_color(camera.render(rgb=True)[0], masks)
+    assert_equal(get_shown_color(colors[:, 0], colors[:, 3], colors[:, 4]), [GREEN, BLUE][-n_envs_:])
+
+    # The deformable entities switch their variant per environment as a rigid one does, the visual geom of the FEM
+    # entity reading the variant of each environment as the entity set it.
+    block.set_texture(variant=[1, 0][:n_envs_])
+    cube.set_texture(variant=[1, 0][:n_envs_])
+    _, _, segmentation, _ = deformable_camera.render(rgb=False, segmentation=True)
+    boxes_seg_idx = np.array([entity.idx + 1 for entity in (block, cube, box_black, box_white)])
+    boxes_masks = (segmentation == boxes_seg_idx[:, None, None, None]) & envs_rows_mask[:, :, None]
+    boxes_colors = get_masks_mean_color(deformable_camera.render(rgb=True)[0], boxes_masks)
+    assert_equal(get_shown_color(boxes_colors[:2], boxes_colors[2], boxes_colors[3]), [BLUE, RED][:n_envs_])
+    assert_equal(block.vgeoms[0].get_texture()[..., 0, 0, :], [BLUE, RED][:n_envs_])
+    assert_equal(block.get_texture()[..., 0, 0, :], [BLUE, RED][:n_envs_])
+
+
+@pytest.mark.required
+def test_surface_metallic_roughness(glossy_quad_obj, show_viewer):
+    GRAY = (0.3, 0.3, 0.3)
+    HALF = (0.5, 0.5, 0.5)
+    EMISSION = 0.02
+    DARK = 0.001
+
+    # A dielectric, a polished metal and a rough metal of the same gray, a dark rough metal lit by its emission, gold
+    # and aluminium of the same tint, a white image tinted by its image color beside a plain surface of that color, and
+    # an asset drawn as a metal whose material sets its shininess. The dielectric and the polished metal share one
+    # texture. The dark metal faces the camera, where it reflects none of the light of the lamps.
+    gray_texture = gs.textures.ImageTexture(
+        image_array=np.full((4, 4, 3), 128, dtype=np.uint8),
+    )
+    tinted_texture = gs.textures.ImageTexture(
+        image_array=np.full((4, 4, 3), 255, dtype=np.uint8),
+        image_color=HALF,
+    )
+    scene, planes, camera = build_planes_scene(
+        (
+            gs.surfaces.Rough(
+                diffuse_texture=gray_texture,
+            ),
+            gs.surfaces.Default(
+                roughness=0.1,
+                metallic=1.0,
+                diffuse_texture=gray_texture,
+            ),
+            gs.surfaces.Default(
+                color=HALF,
+                metallic=1.0,
+            ),
+            gs.surfaces.Default(
+                color=(DARK, DARK, DARK),
+                roughness=1.0,
+                metallic=1.0,
+                emissive=(EMISSION, EMISSION, EMISSION),
+            ),
+            gs.surfaces.Gold(
+                color=GRAY,
+            ),
+            gs.surfaces.Aluminium(
+                color=GRAY,
+            ),
+            gs.surfaces.Rough(
+                color=HALF,
+            ),
+            gs.surfaces.Rough(
+                diffuse_texture=tinted_texture,
+            ),
+        ),
+        plane_size=(1.0, 1.0),
+        camera_pos=(0.0, 0.0, 4.0),
+        camera_res=(512, 64),
+        split_envs=True,
+        show_viewer=show_viewer,
+    )
+    quad = scene.add_entity(
+        morph=gs.morphs.Mesh(
+            file=glossy_quad_obj,
+            pos=(5.625, 0.0, 0.0),
+            fixed=True,
+        ),
+        surface=gs.surfaces.Default(
+            metallic=1.0,
+        ),
+    )
+    # A primitive holds no texture coordinates, so it is drawn with the mean color of an image texture
+    boxes = [
+        scene.add_entity(
+            morph=gs.morphs.Box(
+                size=(1.0, 1.0, 0.05),
+                pos=(box_x, 0.0, 0.0),
+                fixed=True,
+            ),
+            surface=surface,
+        )
+        for box_x, surface in (
+            (6.875, gs.surfaces.Rough(color=HALF)),
+            (8.125, gs.surfaces.Rough(diffuse_texture=tinted_texture)),
+        )
+    ]
+    scene.build(n_envs=2)
+
+    rgb, _, segmentation, _ = camera.render(rgb=True, segmentation=True)
+    entities = (*planes, quad, *boxes)
+    masks = segmentation[:, None] == np.array([entity.idx + 1 for entity in entities])[:, None, None]
+    (
+        color_dielectric,
+        color_metal_polished,
+        color_metal_rough,
+        color_emissive,
+        color_gold,
+        color_aluminium,
+        color_plain,
+        color_tinted,
+        color_quad,
+        color_box_plain,
+        color_box_tinted,
+    ) = get_masks_mean_color(rgb, masks).swapaxes(0, 1)
+    # A metal diffuses no light. A polished one mirrors the sky, which outshines the light that a rough one scatters,
+    # and a dielectric diffuses more light than a rough metal.
+    assert (color_metal_polished > color_metal_rough + 10.0).all()
+    assert (color_dielectric > color_metal_rough + 10.0).all()
+    # The shininess of the asset sets the roughness of its surface, which draws it between a polished and a rough metal
+    assert (color_quad > color_metal_rough + 10.0).all() and (color_quad < color_metal_polished).all()
+    # Each metal reflects light in the color of its albedo, which the color of its surface tints: gold reflects less
+    # blue than red, and aluminium all colors alike
+    assert (color_gold[..., 2] < 0.75 * color_gold[..., 0]).all()
+    assert_allclose(color_aluminium[..., 0], color_aluminium[..., 2], atol=1.0)
+    # The image color of a texture scales its texels, on a mesh with texture coordinates and on a primitive alike
+    assert_allclose(color_tinted, color_plain, atol=0.5)
+    assert_allclose(color_box_tinted, color_box_plain, atol=0.5)
+    # The dark metal shows its emission and its color under the ambient light, encoded as sRGB values
+    radiance = EMISSION + (DARK / 12.92 if DARK <= 0.04045 else ((DARK + 0.055) / 1.055) ** 2.4)
+    assert_allclose(color_emissive, 255.0 * (1.055 * radiance ** (1.0 / 2.4) - 0.055), atol=0.5)
+
+
+@pytest.mark.required
 @pytest.mark.parametrize(
     "renderer_type",
     [RENDERER_TYPE.RASTERIZER, RENDERER_TYPE.BATCHRENDER_RASTERIZER, RENDERER_TYPE.BATCHRENDER_RAYTRACER],
 )
-@pytest.mark.parametrize("n_envs", [0, 4])
+# Debug mode is forced for the batched scene, whose rendered snapshots are sensitive to fast-math
+@pytest.mark.parametrize("n_envs", [0, pytest.param(4, marks=pytest.mark.debug(True))])
 def test_render_api_advanced(tmp_path, n_envs, show_viewer, png_snapshot, renderer_type, renderer):
-    # Small discrepancies between different hardware due the different physics integration
-    png_snapshot.extension._std_err_threshold = 1.2
+    # Coincident triangles, which the meshes of the robot hold, tie in the depth test. Every rasterizer breaks the tie
+    # with its own rounding, so that the surfaces they cover come out speckled differently from one to the next.
+    png_snapshot.extension._std_err_threshold = 2.0
 
     CAM_RES = (256, 256)
     DIFF_TOL = 0.01
@@ -202,26 +675,20 @@ def test_render_api_advanced(tmp_path, n_envs, show_viewer, png_snapshot, render
             enable_collision=False,
         ),
         vis_options=gs.options.VisOptions(
-            env_separate_rigid=False,
-            # Disable shadows systematically for Rasterizer because they are forcibly disabled on CPU backend anyway
-            shadow=(renderer_type != RENDERER_TYPE.RASTERIZER),
+            split_envs=False,
         ),
         renderer=renderer,
         show_viewer=False,
         show_FPS=False,
-    )
-    scene.add_entity(
-        morph=gs.morphs.Plane(),
-        surface=gs.surfaces.Aluminium(
-            ior=10.0,
-        ),
     )
     robot = scene.add_entity(
         gs.morphs.URDF(
             file="urdf/go2/urdf/go2.urdf",
             merge_fixed_links=False,
         ),
-        material=gs.materials.Rigid(rho=200.0),
+        material=gs.materials.Rigid(
+            rho=200.0,
+        ),
     )
     cam_debug = scene.add_camera(
         res=(640, 480),
@@ -305,6 +772,10 @@ def test_render_api_advanced(tmp_path, n_envs, show_viewer, png_snapshot, render
         qvel[:6] = torch.as_tensor(np.random.rand(6), dtype=gs.tc_float, device=gs.device) - 0.5
         robot.set_dofs_velocity(qvel, envs_idx=([i] if n_envs else None))
 
+    # A marker in front of the robot, which the debug camera draws whatever the renderer of the scene, the Rasterizer
+    # rendering it, and the camera sharing its pose leaves out.
+    scene.draw_debug_sphere(pos=(0.3, 0.1, 0.9), radius=0.1, color=(1.0, 0.0, 1.0, 1.0))
+
     # Run a few simulation steps while monitoring the result
     cam_debug.start_recording(save_to_filename=(tmp_path / "video.mp4"))
 
@@ -380,14 +851,9 @@ def test_render_api_advanced(tmp_path, n_envs, show_viewer, png_snapshot, render
         # Check that images are changing over time.
         # We expect sufficient difference between two consecutive frames.
         if frames_prev is not None:
-            try:
-                for img_data_prev, img_data in zip(frames_prev, frame_data):
-                    img_diff = np.abs(img_data_prev - img_data)
-                    assert np.sum(img_diff > np.finfo(np.float32).eps) > DIFF_TOL * img_data.size
-            except AssertionError:
-                if sys.platform == "darwin" and scene.visualizer.is_software:
-                    pytest.xfail("Flaky on MacOS with Apple Software Renderer. Successive captures are too close.")
-                raise
+            for img_data_prev, img_data in zip(frames_prev, frame_data):
+                img_diff = np.abs(img_data_prev - img_data)
+                assert np.sum(img_diff > np.finfo(np.float32).eps) > DIFF_TOL * img_data.size
         frames_prev = frame_data
 
         # Add current frame to monitor video
@@ -397,20 +863,20 @@ def test_render_api_advanced(tmp_path, n_envs, show_viewer, png_snapshot, render
 
     cam_debug.stop_recording()
 
+    rgb_0, *_ = cam_0.render(rgb=True)
+    for rgb_i, is_marker_drawn in ((rgb_debug, True), (tensor_to_array(rgb_0), False)):
+        red, green, blue = np.moveaxis(rgb_i, -1, 0)
+        assert ((red > 150) & (green < 80) & (blue > 150)).any() == is_marker_drawn
+
     # Every simulation step must have contributed exactly one frame at the default framerate, which is higher than
     # the step rate of this scene
     with av.open(tmp_path / "video.mp4") as container:
         assert sum(1 for _ in container.decode(video=0)) == NUM_STEPS
 
     # Verify that the output is correct pixel-wise over multiple simulation steps
-    try:
-        for image_file in sorted(tmp_path.rglob("*.png")):
-            with open(image_file, "rb") as f:
-                assert f.read() == png_snapshot
-    except AssertionError:
-        if sys.platform == "darwin" and scene.visualizer.is_software:
-            pytest.xfail("Flaky on MacOS with Apple Software Renderer. Pixel-matching failure.")
-        raise
+    for image_file in sorted(tmp_path.rglob("*.png")):
+        with open(image_file, "rb") as f:
+            assert f.read() == png_snapshot
 
 
 @pytest.mark.slow  # ~250s
@@ -427,10 +893,10 @@ def test_deterministic(tmp_path, renderer_type, renderer, show_viewer, tol):
 
     scene = gs.Scene(
         vis_options=gs.options.VisOptions(
-            # rendered_envs_idx=(0, 1, 2),
-            env_separate_rigid=False,
             # When env are not separated, their world pos is different, which affects lighting
             shadow=False,
+            # rendered_envs_idx=(0, 1, 2),
+            split_envs=False,
         ),
         renderer=renderer,
         show_viewer=False,
@@ -541,7 +1007,7 @@ def test_deterministic(tmp_path, renderer_type, renderer, show_viewer, tol):
         ),
     )
     scene.add_entity(
-        morph=gs.morphs.Mesh(
+        gs.morphs.Mesh(
             file="meshes/wooden_sphere_OBJ/wooden_sphere.obj",
             scale=0.025,
             pos=(0.2, -0.5, 0.2),
@@ -574,13 +1040,6 @@ def test_deterministic(tmp_path, renderer_type, renderer, show_viewer, tol):
     )
     scene.build(n_envs=3, env_spacing=(2.0, 2.0))
 
-    # Apple Software Renderer is fully deterministic: successive captures do not match exactly
-    if sys.platform == "darwin" and scene.visualizer.is_software:
-        tol_env = tol_step = 1.0
-    else:
-        tol_env = 0.002
-        tol_step = gs.EPS
-
     cam.start_recording(save_to_filename=(tmp_path / "video.mp4"))
     for _ in range(7):
         dofs_lower_bound, dofs_upper_bound = robot.get_dofs_limit()
@@ -595,7 +1054,7 @@ def test_deterministic(tmp_path, renderer_type, renderer, show_viewer, tol):
 
             if IS_BATCHRENDER:
                 rgb_array_all, *_ = cam.render(
-                    rgb=True, depth=False, segmentation=False, colorize_seg=False, normal=False, force_render=True
+                    rgb=True, depth=False, segmentation=False, colorize_seg=False, normal=False
                 )
 
             env_rgb_array = None
@@ -610,30 +1069,21 @@ def test_deterministic(tmp_path, renderer_type, renderer, show_viewer, tol):
                     env_offset = scene.envs_offset[i_b] - scene.envs_offset[cam.env_idx]
                     cam.set_pose(pos=CAM_POS_LOCAL + env_offset, lookat=CAM_LOOKAT_LOCAL + env_offset)
                     rgb_array, *_ = cam.render(
-                        rgb=True, depth=False, segmentation=False, colorize_seg=False, normal=False, force_render=True
+                        rgb=True, depth=False, segmentation=False, colorize_seg=False, normal=False
                     )
                 rgb_array = tensor_to_array(rgb_array).astype(np.float32)
 
-                rgb_std = rgb_array.reshape((-1, 3)).std(axis=0).max()
-                try:
-                    assert rgb_std > 20.0
-                except AssertionError:
-                    if rgb_std < gs.EPS:
-                        if sys.platform == "darwin" and scene.visualizer.is_software:
-                            pytest.xfail(
-                                "Flaky on MacOS with Apple Software Renderer. Nothing but the background was rendered."
-                            )
-                    raise
+                assert rgb_array.reshape((-1, 3)).std(axis=0).max() > 20.0
                 if env_rgb_array is None:
                     env_rgb_array = rgb_array
                 else:
                     rgb_env_diff = np.abs(env_rgb_array - rgb_array)
-                    assert rgb_env_diff.mean() < tol_env, "Per-env renders do not match"
+                    assert rgb_env_diff.mean() < 0.002, "Per-env renders do not match"
 
             steps_rgb_arrays.append(env_rgb_array)
 
         rgb_step_diff = np.abs(np.diff(steps_rgb_arrays, axis=0))
-        assert rgb_step_diff.mean() < tol_step, "Per-step renders do not match"
+        assert rgb_step_diff.mean() < gs.EPS, "Per-step renders do not match"
 
     cam.stop_recording()
 
@@ -655,15 +1105,15 @@ def test_renders_heterogeneous_entities(n_envs, show_viewer, png_snapshot, rende
     IS_BATCHRENDER = renderer_type in (RENDERER_TYPE.BATCHRENDER_RASTERIZER, RENDERER_TYPE.BATCHRENDER_RAYTRACER)
 
     scene = gs.Scene(
-        renderer=renderer,
         vis_options=gs.options.VisOptions(
-            env_separate_rigid=False,
             shadow=False,
+            split_envs=False,
         ),
+        renderer=renderer,
         show_viewer=show_viewer,
     )
     scene.add_entity(
-        morph=gs.morphs.Plane(
+        gs.morphs.Plane(
             plane_size=(5.0, 5.0),
         ),
     )
@@ -676,7 +1126,7 @@ def test_renders_heterogeneous_entities(n_envs, show_viewer, png_snapshot, rende
         ),
     )
     heterogeneous = scene.add_entity(
-        morph=(
+        (
             gs.morphs.Sphere(
                 radius=0.3,
             ),
@@ -714,10 +1164,6 @@ def test_renders_heterogeneous_entities(n_envs, show_viewer, png_snapshot, rende
         )
 
     scene.build(n_envs=n_envs)
-
-    if sys.platform == "darwin" and scene.visualizer.is_software:
-        # Small discrepancies between different hardware due the different physics integration
-        png_snapshot.extension._std_err_threshold = 3.0
 
     # The sphere variant fills the first environments and the duck the rest, placed on opposite sides so the duck
     # (yellow) occupies a known half of the image. The box (homogeneous) sits at the back of every environment.
@@ -775,19 +1221,23 @@ def test_renders_heterogeneous_entities(n_envs, show_viewer, png_snapshot, rende
 
 
 @pytest.mark.parametrize(
-    "renderer_type",
-    [RENDERER_TYPE.RASTERIZER, RENDERER_TYPE.BATCHRENDER_RASTERIZER, RENDERER_TYPE.BATCHRENDER_RAYTRACER],
+    "renderer_type, is_debug",
+    [
+        (RENDERER_TYPE.RASTERIZER, False),
+        (RENDERER_TYPE.RASTERIZER, True),
+        (RENDERER_TYPE.BATCHRENDER_RASTERIZER, False),
+        (RENDERER_TYPE.BATCHRENDER_RAYTRACER, False),
+    ],
 )
 @pytest.mark.parametrize("segmentation_level", ["entity", "link", "geom"])
-@pytest.mark.parametrize("particle_mode", ["visual", "particle"])
-def test_segmentation_map(segmentation_level, particle_mode, renderer_type, renderer, show_viewer):
+def test_segmentation_map(segmentation_level, is_debug, renderer_type, renderer, show_viewer):
     scene = gs.Scene(
+        rigid_options=gs.options.RigidOptions(
+            enable_collision=False,  # Disable many physics features to speedup compilation
+        ),
         fem_options=gs.options.FEMOptions(
             use_implicit_solver=True,  # Implicit solver allows for larger timestep without failure on GPU backend
             n_pcg_iterations=40,  # Reduce number of iterations to speedup runtime
-        ),
-        rigid_options=gs.options.RigidOptions(
-            enable_collision=False,  # Disable many physics features to speedup compilation
         ),
         coupler_options=gs.options.LegacyCouplerOptions(
             rigid_mpm=False,
@@ -800,6 +1250,7 @@ def test_segmentation_map(segmentation_level, particle_mode, renderer_type, rend
             fem_sph=False,
         ),
         vis_options=gs.options.VisOptions(
+            debug=is_debug,
             segmentation_level=segmentation_level,
         ),
         renderer=renderer,
@@ -808,28 +1259,28 @@ def test_segmentation_map(segmentation_level, particle_mode, renderer_type, rend
     )
 
     robot = scene.add_entity(
-        morph=gs.morphs.URDF(
+        gs.morphs.URDF(
             file="urdf/simple/two_link_arm.urdf",
             pos=(-1.0, -1.0, 0.5),
             euler=(0, 0, 90),
         ),
     )
 
-    # We don't test "recon" for vis_mode because it is hard to install.
-    materials = ((gs.materials.Rigid(), "visual"),)
+    # Each duck is drawn as its material decides, the liquid as a reconstructed surface, and in the debug view as its
+    # kind of entity is by default, the kinematic duck drawing nothing since it is visual only.
+    materials = (gs.materials.Rigid(),)
     if renderer_type == RENDERER_TYPE.RASTERIZER:
         materials = (
             *materials,
-            (gs.materials.Tool(), "visual"),
-            (gs.materials.FEM.Elastic(), "visual"),
-            (gs.materials.MPM.Elastic(), particle_mode),
-            (gs.materials.PBD.Cloth(), particle_mode),
-            (gs.materials.SPH.Liquid(), "particle" if particle_mode == "visual" else particle_mode),
-            (gs.materials.Kinematic(), "visual"),
+            gs.materials.FEM.Elastic(),
+            gs.materials.MPM.Elastic(),
+            gs.materials.PBD.Cloth(),
+            gs.materials.SPH.Liquid(),
+            gs.materials.Kinematic(),
         )
 
     ducks = []
-    for i, (material, vis_mode) in enumerate(materials):
+    for i, material in enumerate(materials):
         col_idx, row_idx = i // 3 - 1, i % 3 - 1
         ducks.append(
             scene.add_entity(
@@ -841,7 +1292,6 @@ def test_segmentation_map(segmentation_level, particle_mode, renderer_type, rend
                 ),
                 surface=gs.surfaces.Default(
                     color=np.random.rand(3),
-                    vis_mode=vis_mode,
                 ),
             )
         )
@@ -853,33 +1303,66 @@ def test_segmentation_map(segmentation_level, particle_mode, renderer_type, rend
         lookat=(0, 0, 0.5),
         fov=40,
         GUI=show_viewer,
+        debug=is_debug,
     )
     scene.build()
 
-    # Segmentation count: background(1) + URDF links/entity + duck materials. Rigid and Kinematic ducks use
-    # add_rigid_node (tuple keys at link/geom level), other ducks use add_static_node (int keys). The URDF has
-    # 2 visual links. FEM entities use per-visual-geom tuple keys (entity.idx, i_g) only at "geom" level; at "link"
-    # and "entity" levels they fall back to a plain int entity.idx.
-    n_rigid_like = sum(isinstance(m, gs.materials.Kinematic) for m, _ in materials)
-    n_fem_geom = (
-        sum(isinstance(m, gs.materials.FEM.Elastic) for m, _ in materials) if segmentation_level == "geom" else 0
-    )
-    seg_num = len(materials) + (2 if segmentation_level == "entity" else 3)
     idx_dict = scene.segmentation_idx_dict
-    assert len(idx_dict) == seg_num
-    comp_key = 0
-    for seg_key in idx_dict.values():
-        if isinstance(seg_key, tuple):
-            comp_key += 1
-    # At entity level no tuple keys; at link level: 2 URDF links + rigid-like ducks; at geom level additionally
-    # one tuple per FEM visual geom (the FEM ducks have one each, so counting FEM entities suffices).
-    assert comp_key == (0 if segmentation_level == "entity" else 2 + n_rigid_like + n_fem_geom)
+    # The kinematic duck is visual only, which the debug view leaves out
+    debug_entities_idx = [
+        entity.idx
+        for entity in scene.entities
+        if isinstance(entity.material, gs.materials.Rigid) or not isinstance(entity.material, gs.materials.Kinematic)
+    ]
+    if is_debug:
+        # The debug view holds a key per collision geom of each rigid entity, and one per entity of the other kinds
+        rigid_keys = set()
+        for entity in scene.entities:
+            if isinstance(entity.material, gs.materials.Rigid):
+                for geom in entity.geoms:
+                    rigid_keys.add(
+                        {
+                            "entity": entity.idx,
+                            "link": (entity.idx, geom.link.idx),
+                            "geom": (entity.idx, geom.link.idx, geom.idx),
+                        }[segmentation_level]
+                    )
+        seg_keys = set(idx_dict.values()) - {-1}
+        assert rigid_keys <= seg_keys
+        with pytest.raises(gs.GenesisException, match="debug representations"):
+            scene.rigid_solver.render_context.get_shapes(debug_vis_mode="tet")
+        assert sorted(key if isinstance(key, int) else key[0] for key in seg_keys - rigid_keys) == [
+            entity.idx for entity in scene.entities if not isinstance(entity.material, gs.materials.Kinematic)
+        ]
+    else:
+        # Segmentation count: background(1) + URDF links/entity + duck materials. Rigid and Kinematic ducks hold tuple
+        # keys at link/geom level, other ducks int keys. The URDF has 2 visual links. FEM entities hold per-visual-geom
+        # tuple keys (entity.idx, i_g) only at "geom" level, and a plain int entity.idx at "link" and "entity" levels.
+        n_rigid_like = sum(isinstance(m, gs.materials.Kinematic) for m in materials)
+        n_fem_geom = (
+            sum(isinstance(m, gs.materials.FEM.Elastic) for m in materials) if segmentation_level == "geom" else 0
+        )
+        seg_num = len(materials) + (2 if segmentation_level == "entity" else 3)
+        assert len(idx_dict) == seg_num
+        n_tuple_keys = sum(isinstance(seg_key, tuple) for seg_key in idx_dict.values())
+        # At entity level no tuple keys; at link level: 2 URDF links + rigid-like ducks; at geom level additionally
+        # one tuple per FEM visual geom (the FEM ducks have one each, so counting FEM entities suffices).
+        assert n_tuple_keys == (0 if segmentation_level == "entity" else 2 + n_rigid_like + n_fem_geom)
 
     for i in range(2):
         scene.step()
         _, _, seg, _ = camera.render(rgb=False, depth=False, segmentation=True, colorize_seg=False, normal=False)
         seg = tensor_to_array(seg)
-        assert_equal(np.sort(np.unique(seg.flat)), np.arange(0, seg_num))
+        if is_debug:
+            # Some collision geoms hide behind others, so that every entity the physics sees shows in the image rather
+            # than every key.
+            seg_entities_idx = {
+                seg_key if isinstance(seg_key, int) else seg_key[0]
+                for seg_key in (idx_dict[seg_idx] for seg_idx in np.unique(seg.flat) if seg_idx > 0)
+            }
+            assert sorted(seg_entities_idx) == debug_entities_idx
+        else:
+            assert_equal(np.sort(np.unique(seg.flat)), np.arange(0, seg_num))
 
 
 @pytest.mark.required
@@ -889,8 +1372,10 @@ def test_multi_submesh_fem_render(renderer_type, renderer, show_viewer, png_snap
 
     scene = gs.Scene(
         vis_options=gs.options.VisOptions(
-            # Disable shadows systematically for Rasterizer because they are forcibly disabled on CPU backend anyway
-            shadow=(renderer_type != RENDERER_TYPE.RASTERIZER),
+            split_envs=(renderer_type == RENDERER_TYPE.RASTERIZER),
+            # RayTracer draws all rendered environments into one scene, so select env 0 alone to avoid superimposing
+            # the two unspaced environments.
+            rendered_envs_idx=[0] if renderer_type == RENDERER_TYPE.RAYTRACER else None,
             segmentation_level="geom",
         ),
         renderer=renderer,
@@ -914,14 +1399,14 @@ def test_multi_submesh_fem_render(renderer_type, renderer, show_viewer, png_snap
         GUI=show_viewer,
         denoise=False,
     )
-    scene.build()
+    scene.build(n_envs=2)
 
-    # Move the entity after build so rendering exercises the per-sub-mesh vertex update path.
-    fem.set_position([0.0, 0.0, 0.2])
+    # Move the entity after build so rendering exercises the per-sub-mesh vertex update path. The second environment
+    # holds it lower, so that each environment of a split render shows its own copy.
+    fem.set_position([[0.0, 0.0, 0.2], [0.0, 0.0, 0.1]])
 
-    # The Apple Software Renderer that macOS CI falls back to differs from hardware on anti-aliased channels, and
-    # RayTracer is non-deterministic across GPUs; relax the pixel match for the color-like outputs in both cases.
-    if scene.visualizer.is_software or renderer_type == RENDERER_TYPE.RAYTRACER:
+    # RayTracer is non-deterministic across GPUs: relax the pixel match for the color-like outputs
+    if renderer_type == RENDERER_TYPE.RAYTRACER:
         png_snapshot.extension._std_err_threshold = 3.0
         png_snapshot.extension._blurred_kernel_size = 3
 
@@ -930,10 +1415,16 @@ def test_multi_submesh_fem_render(renderer_type, renderer, show_viewer, png_snap
         rgb, *_ = camera.render(rgb=True)
         assert rgb_array_to_png_bytes(rgb) == png_snapshot
     else:
-        rgb, depth, seg, normal = camera.render(rgb=True, depth=True, segmentation=True, colorize_seg=True, normal=True)
-        assert rgb_array_to_png_bytes(rgb) == png_snapshot
-        assert rgb_array_to_png_bytes(as_grayscale_image(tensor_to_array(depth))) == png_snapshot
-        assert rgb_array_to_png_bytes(normal) == png_snapshot
+        (rgb_0, _), (depth_0, _), (seg_0, seg_1), (normal_0, _) = camera.render(
+            rgb=True, depth=True, segmentation=True, colorize_seg=True, normal=True
+        )
+        # Each environment shows its own copy of the entity, held at a different height.
+        is_fem_0, is_fem_1 = (seg.any(axis=-1) for seg in (seg_0, seg_1))
+        assert is_fem_0.any() and is_fem_1.any()
+        assert (is_fem_0 != is_fem_1).any()
+        assert rgb_array_to_png_bytes(rgb_0) == png_snapshot
+        assert rgb_array_to_png_bytes(as_grayscale_image(tensor_to_array(depth_0))) == png_snapshot
+        assert rgb_array_to_png_bytes(normal_0) == png_snapshot
 
         # Segmentation ids are integer labels rasterized without anti-aliasing, so coverage is fixed by the OpenGL
         # fill rules and identical on every renderer: assert the map bit-exactly. This is the channel that proves
@@ -941,7 +1432,7 @@ def test_multi_submesh_fem_render(renderer_type, renderer, show_viewer, png_snap
         png_snapshot.extension._std_err_threshold = 0.0
         png_snapshot.extension._ratio_err_threshold = 0.0
         png_snapshot.extension._blurred_kernel_size = 1
-        assert rgb_array_to_png_bytes(seg) == png_snapshot
+        assert rgb_array_to_png_bytes(seg_0) == png_snapshot
 
 
 @pytest.mark.required
@@ -983,16 +1474,16 @@ def test_point_cloud(renderer_type, renderer, show_viewer):
             intensity=0.5,
         )
     scene.add_entity(
-        morph=gs.morphs.Sphere(
-            pos=(0.0, OBJ_OFFSET, 0.0),
+        gs.morphs.Sphere(
             radius=SPHERE_RADIUS,
+            pos=(0.0, OBJ_OFFSET, 0.0),
             fixed=True,
         ),
     )
     scene.add_entity(
-        morph=gs.morphs.Box(
-            pos=(0.0, -OBJ_OFFSET, 0.0),
+        gs.morphs.Box(
             size=(2.0 * BOX_HALFSIZE, 2.0 * BOX_HALFSIZE, 2.0 * BOX_HALFSIZE),
+            pos=(0.0, -OBJ_OFFSET, 0.0),
             fixed=True,
         )
     )
@@ -1151,16 +1642,42 @@ def test_context_isolation(renderer_type):
     # that interleaving by destroying scene B in the middle of scene A's render, and assert A renders exactly as it
     # does without the interference, rather than rendering on B's destroyed context or losing its context entirely.
     # The two scenes must own independent renderers, hence a fresh Rasterizer each rather than a shared instance.
-    scene_a = gs.Scene(renderer=gs.renderers.Rasterizer(), show_viewer=False, show_FPS=False)
-    scene_a.add_entity(gs.morphs.Box(pos=(0.0, 0.0, 0.5), size=(0.3, 0.3, 0.3)))
-    camera_a = scene_a.add_camera(res=(64, 64), pos=(1.5, 1.5, 1.0), lookat=(0.0, 0.0, 0.0))
+    scene_a = gs.Scene(
+        renderer=gs.renderers.Rasterizer(),
+        show_viewer=False,
+        show_FPS=False,
+    )
+    scene_a.add_entity(
+        gs.morphs.Box(
+            size=(0.3, 0.3, 0.3),
+            pos=(0.0, 0.0, 0.5),
+        )
+    )
+    camera_a = scene_a.add_camera(
+        res=(64, 64),
+        pos=(1.5, 1.5, 1.0),
+        lookat=(0.0, 0.0, 0.0),
+    )
     scene_a.build()
     rgb_reference = camera_a.render(rgb=True)[0]
 
     # Distinct content so that rendering A on B's context would be visibly wrong rather than coincidentally equal.
-    scene_b = gs.Scene(renderer=gs.renderers.Rasterizer(), show_viewer=False, show_FPS=False)
-    scene_b.add_entity(gs.morphs.Box(pos=(0.0, 0.0, 5.0), size=(0.3, 0.3, 0.3)))
-    camera_b = scene_b.add_camera(res=(64, 64), pos=(1.5, 1.5, 1.0), lookat=(0.0, 0.0, 0.0))
+    scene_b = gs.Scene(
+        renderer=gs.renderers.Rasterizer(),
+        show_viewer=False,
+        show_FPS=False,
+    )
+    scene_b.add_entity(
+        gs.morphs.Box(
+            size=(0.3, 0.3, 0.3),
+            pos=(0.0, 0.0, 5.0),
+        )
+    )
+    camera_b = scene_b.add_camera(
+        res=(64, 64),
+        pos=(1.5, 1.5, 1.0),
+        lookat=(0.0, 0.0, 0.0),
+    )
     scene_b.build()
     camera_b.render(rgb=True)
 
@@ -1192,7 +1709,6 @@ def test_context_isolation(renderer_type):
     )
 
 
-@pytest.mark.slow  # ~250s
 @pytest.mark.required
 @pytest.mark.parametrize("n_envs", [0, 2])
 @pytest.mark.parametrize("renderer_type", [RENDERER_TYPE.RASTERIZER])
@@ -1201,8 +1717,8 @@ def test_camera_follow_entity(n_envs, renderer, show_viewer):
 
     scene = gs.Scene(
         vis_options=gs.options.VisOptions(
-            rendered_envs_idx=[max(n_envs - 1, 0)],
             segmentation_level="entity",
+            rendered_envs_idx=[max(n_envs - 1, 0)],
         ),
         renderer=renderer,
         show_viewer=False,
@@ -1243,23 +1759,19 @@ def test_camera_follow_entity(n_envs, renderer, show_viewer):
     # Second render - same
     for i, obj in enumerate(scene.entities):
         obj.set_pos((10.0, 0.0, i), envs_idx=([1] if n_envs else None))
-    force_render = True
     for entity_idx, cam in enumerate(scene.visualizer.cameras, 1):
-        _, _, seg, _ = cam.render(rgb=False, segmentation=True, force_render=force_render)
+        _, _, seg, _ = cam.render(rgb=False, segmentation=True)
         assert (np.unique(seg) == (0, entity_idx)).all()
         assert ((seg != 0) == seg_mask).all()
-        force_render = False
 
     # Third render - All objects but all different
     for i, obj in enumerate(scene.entities):
         obj.set_pos((0.1 * ((i // 2) % 2 - 1), 0.1 * (i % 2), 0.1 * i), envs_idx=([1] if n_envs else None))
-    force_render = True
     seg_masks = []
     for cam in scene.visualizer.cameras:
-        _, _, seg, _ = cam.render(rgb=False, segmentation=True, force_render=force_render)
+        _, _, seg, _ = cam.render(rgb=False, segmentation=True)
         assert (np.unique(seg) == np.arange(len(scene.entities) + 1)).all()
         seg_masks.append(seg != 0)
-        force_render = False
     assert np.diff(seg_masks, axis=0).any(axis=(1, 2)).all()
 
     # Track a trajectory over time
@@ -1268,9 +1780,63 @@ def test_camera_follow_entity(n_envs, renderer, show_viewer):
         quat = gu.rotvec_to_quat(np.pi * (np.random.rand(3) - 0.5))
         obj.set_pos(pos + np.array([10.0, 0.0, 0.0]), envs_idx=([1] if n_envs else None))
         obj.set_quat(quat, envs_idx=([1] if n_envs else None))
-        _, _, seg, _ = cam.render(segmentation=True, force_render=True)
+        _, _, seg, _ = cam.render(segmentation=True)
         assert (np.unique(seg) == (0, entity_idx)).all()
         assert not seg[tuple([*range(0, res // 3), *range(2 * res // 3, res)] for res in CAM_RES)].any()
+
+
+@pytest.mark.required
+@pytest.mark.parametrize("renderer_type", [RENDERER_TYPE.RASTERIZER])
+def test_rod_cube_contact_arrows(renderer, png_snapshot, show_viewer):
+    # The contact arrows of a slender rod scale with its thickness, those of a cube with its diagonal. Both start a
+    # ten-thousandth into the ground, so that they touch it from the first step.
+    PENETRATION = 1e-4
+    ROD_RADIUS = 0.02
+    CUBE_SIZE = 0.05
+
+    scene = gs.Scene(
+        vis_options=gs.options.VisOptions(
+            debug=True,
+        ),
+        renderer=renderer,
+        show_viewer=False,
+        show_FPS=False,
+    )
+    scene.add_entity(
+        gs.morphs.Plane(
+            # Software rendering backends misrasterize geometry reaching outside the frustum
+            plane_size=(0.46, 0.26),
+        ),
+    )
+    scene.add_entity(
+        gs.morphs.Cylinder(
+            radius=ROD_RADIUS,
+            height=0.4,
+            pos=(0.0, -0.05, ROD_RADIUS - PENETRATION),
+            euler=(0.0, 90.0, 0.0),
+        ),
+        visualize_contact=True,
+    )
+    scene.add_entity(
+        gs.morphs.Box(
+            size=(CUBE_SIZE, CUBE_SIZE, CUBE_SIZE),
+            pos=(0.0, 0.08, 0.5 * CUBE_SIZE - PENETRATION),
+        ),
+        visualize_contact=True,
+    )
+    cam = scene.add_camera(
+        res=(512, 288),
+        pos=(0.3, -0.4, 0.3),
+        lookat=(0.02, -0.03, 0.0),
+        fov=40,
+        GUI=show_viewer,
+        debug=True,
+    )
+    scene.build()
+    scene.step()
+
+    rgb, *_ = cam.render()
+    assert rgb_array_to_png_bytes(rgb) == png_snapshot
 
 
 @pytest.mark.required
@@ -1282,7 +1848,10 @@ def test_camera_gimbal_lock_singularity(renderer, show_viewer):
         show_viewer=show_viewer,
         show_FPS=False,
     )
-    cam = scene.add_camera(pos=(0.0, -1.5, 5.0), lookat=(0.0, 0.0, 0.0))
+    cam = scene.add_camera(
+        pos=(0.0, -1.5, 5.0),
+        lookat=(0.0, 0.0, 0.0),
+    )
     scene.build()
 
     prev_right = None
@@ -1300,6 +1869,9 @@ def test_camera_gimbal_lock_singularity(renderer, show_viewer):
             assert torch.dot(prev_right, right) > 0.0
 
         prev_right = right
+
+        # The extrinsics follow the camera: the lookat point lies on the optical axis, at the distance of the camera
+        assert_allclose(cam.extrinsics @ (0.0, 0.0, 0.0, 1.0), (0.0, 0.0, np.linalg.norm(cam.pos), 1.0), tol=1e-6)
 
     # Move camera through singularity along x-axis: x=-1.5 to x=1.5 (singularity at x=0)
     prev_right = None
@@ -1328,28 +1900,31 @@ def test_rasterizer_env_separate(renderer, png_snapshot, show_viewer, force_show
     CAM_RES = (256, 256)
     RENDERED_ENVS = (1, 2)
 
-    # One threshold for every frame. Marker lines land on slightly different pixels from one rasterizer to the next,
-    # which the offscreen frames absorb through a blur; the viewer frame holds up without one.
+    # One threshold for every frame. The viewer frame needs it, because its marker lines land on slightly different
+    # pixels depending on the rasterizer.
     STD_ERR_THR = 1.5
-    BLUR_OFFSCREEN = 3
 
     scene = gs.Scene(
+        rigid_options=gs.options.RigidOptions(
+            vis=gs.options.RigidVisOptions(
+                link_frames=True,
+            ),
+        ),
         vis_options=gs.options.VisOptions(
-            rendered_envs_idx=RENDERED_ENVS,
-            env_separate_rigid=True,
             show_world_frame=True,
-            show_link_frame=True,
-            # Disable shadows systematically for Rasterizer because they are forcibly disabled on CPU backend anyway
-            shadow=False,
+            split_envs=True,
+            rendered_envs_idx=RENDERED_ENVS,
         ),
         viewer_options=gs.options.ViewerOptions(
+            res=CAM_RES,
+            run_in_thread=False,
+            # A refresh period long enough for no refresh to fall between a setter and the frame drawn right after it
+            refresh_rate=1,
             # Far enough back for the whole ground to fit in frame, as every camera below requires
             camera_pos=(3.0, 0.3, 2.0),
             camera_lookat=(0.0, 0.0, 0.4),
-            res=CAM_RES,
-            run_in_thread=False,
-            enable_default_keybinds=False,
             enable_help_text=False,
+            enable_default_keybinds=False,
         ),
         renderer=renderer,
         show_viewer=force_show_viewer,
@@ -1384,37 +1959,66 @@ def test_rasterizer_env_separate(renderer, png_snapshot, show_viewer, force_show
         debug=True,
         GUI=show_viewer,
     )
+    cam_bound = scene.add_camera(
+        res=CAM_RES,
+        pos=(3.5, 0.0, 2.5),
+        lookat=(0.0, 0.0, 0.5),
+        fov=30,
+        GUI=show_viewer,
+        env_idx=RENDERED_ENVS[1],
+    )
     scene.build(n_envs=4, env_spacing=(0.3, 0.3))
 
-    # Hardcoded joint positions from a converged 200-step simulation with randomized initial states, each arm resting
-    # against the ground so the contact markers have contacts to draw, in a pose distinct from the other envs.
-    franka.set_dofs_position(
-        [
-            [1.728, -1.763, -2.157, -2.275, -0.327, 2.201, 1.833, 0.018, 0.018],
-            [-2.717, -1.763, -2.217, -2.566, 0.226, 2.933, 1.307, 0.017, 0.017],
-            [-1.411, 1.763, 0.657, -2.817, 1.597, 3.567, 2.872, 0.000, 0.000],
-            [-2.098, 1.763, -1.004, -2.421, -0.227, 2.850, -0.136, 0.020, 0.020],
-        ]
+    # The rendered environments hold an arm resting against the ground, whose contacts give the contact markers
+    # something to draw, and an arm yawed a quarter turn and reaching sideways, so the two render as differently as the
+    # arm's reach allows. The others hold resting arms of their own from a converged simulation.
+    dofs_pos = np.array(
+        (
+            (-2.717, -1.763, -2.217, -2.566, 0.226, 2.933, 1.307, 0.017, 0.017),
+            (1.728, -1.763, -2.157, -2.275, -0.327, 2.201, 1.833, 0.018, 0.018),
+            (1.57, 1.0, 0.0, -0.5, 0.0, 1.5, 0.0, 0.04, 0.04),
+            (-2.098, 1.763, -1.004, -2.421, -0.227, 2.850, -0.136, 0.020, 0.020),
+        )
     )
+    franka.set_dofs_position(dofs_pos)
     scene.step()
 
-    # Capture viewer screenshot when the interactive viewer is enabled
+    # Capture viewer screenshot when the interactive viewer is enabled. The viewer syncs at most once per refresh
+    # period, which the setter right before the step may just have used, so the frame of the step is synced explicitly.
     if force_show_viewer:
+        scene.visualizer.update(force=True)
         pyrender_viewer = scene.visualizer.viewer._pyrender_viewer
         assert pyrender_viewer.is_active
         pyrender_viewer.switch_to()
         pyrender_viewer.on_draw()
-        viewer_rgb = pyrender_viewer._renderer.jit.read_color_buf(*pyrender_viewer._viewport_size, rgba=False)
+        viewer_rgb = pyrender_viewer._renderer.jit.read_color_buf(*pyrender_viewer._viewport_size)
 
         png_snapshot.extension._std_err_threshold = STD_ERR_THR
         assert rgb_array_to_png_bytes(viewer_rgb) == png_snapshot
+
+        # The interactive viewer shows a setter right away, without stepping
+        franka.set_dofs_position(np.roll(dofs_pos, 1, axis=0))
+        pyrender_viewer.on_draw()
+        viewer_rgb_set = pyrender_viewer._renderer.jit.read_color_buf(*pyrender_viewer._viewport_size)
+        scene.visualizer.update(force=True)
+        pyrender_viewer.on_draw()
+        viewer_rgb_forced = pyrender_viewer._renderer.jit.read_color_buf(*pyrender_viewer._viewport_size)
+        assert_equal(viewer_rgb_set, viewer_rgb_forced)
+        # The contacts of the last step no longer hold once a setter moved the arms, so their markers go away until the
+        # next step, as after a reset to the same state
+        scene.reset(scene.get_state())
+        pyrender_viewer.on_draw()
+        viewer_rgb_reset = pyrender_viewer._renderer.jit.read_color_buf(*pyrender_viewer._viewport_size)
+        assert_equal(viewer_rgb_set, viewer_rgb_reset)
+        franka.set_dofs_position(dofs_pos)
+        scene.step()
 
     # Render both cameras
     rgb, *_ = cam.render(rgb=True)
     rgb_debug, *_ = cam_debug.render(rgb=True)
     assert rgb is not None and rgb_debug is not None
 
-    # With env_separate_rigid, renders are batched: (n_rendered_envs, H, W, 3)
+    # With split_envs, renders are batched: (n_rendered_envs, H, W, 3)
     assert rgb.shape == (len(RENDERED_ENVS), *CAM_RES, 3)
     assert rgb_debug.shape == (len(RENDERED_ENVS), *CAM_RES, 3)
 
@@ -1433,6 +2037,33 @@ def test_rasterizer_env_separate(renderer, png_snapshot, show_viewer, force_show
     assert np.abs(rgb_after[0].astype(np.float32) - rgb_before[0].astype(np.float32)).mean() < 1.0
     assert np.abs(rgb_after[1].astype(np.float32) - rgb_before[1].astype(np.float32)).mean() > 5.0
 
+    # Setting the pose of the second rendered environment alone gives the same views
+    cam.set_pose(
+        pos=(3.5, 0.0, 2.5),
+        lookat=(0.0, 0.0, 0.5),
+        up=(0.0, 0.0, 1.0),
+    )
+    cam.set_pose(
+        pos=(0.0, 0.0, 4.0),
+        lookat=(0.0, 0.0, 0.0),
+        up=(0.0, 1.0, 0.0),
+        envs_idx=RENDERED_ENVS[1],
+    )
+    buffers_env = cam.render(rgb=True, depth=True, segmentation=True, normal=True)
+    assert_equal(buffers_env[0], rgb_after)
+    # A camera bound to a rendered environment renders that environment alone, as the batched camera does, whatever
+    # its index among the rendered environments
+    cam_bound.set_pose(
+        pos=(0.0, 0.0, 4.0),
+        lookat=(0.0, 0.0, 0.0),
+        up=(0.0, 1.0, 0.0),
+    )
+    buffers_bound = cam_bound.render(rgb=True, depth=True, segmentation=True, normal=True)
+    for buffer_bound, buffer_env in zip(buffers_bound, buffers_env):
+        assert_equal(buffer_bound, buffer_env[1])
+    with pytest.raises(gs.GenesisException):
+        cam.set_pose(pos=(0.0, 0.0, 4.0), envs_idx=0)
+
     # Restore original camera pose for snapshot comparisons
     cam.set_pose(
         pos=(3.5, 0.0, 2.5),
@@ -1441,13 +2072,12 @@ def test_rasterizer_env_separate(renderer, png_snapshot, show_viewer, force_show
     rgb, *_ = cam.render(rgb=True)
     assert rgb is not None
 
-    # Non-debug camera should NOT show markers — snapshot per env validates only robots are visible
+    # The camera without markers shows the robots alone in each environment
     png_snapshot.extension._std_err_threshold = STD_ERR_THR
-    png_snapshot.extension._blurred_kernel_size = BLUR_OFFSCREEN
     for rgb_i in rgb:
         assert rgb_array_to_png_bytes(rgb_i) == png_snapshot
 
-    # Debug camera SHOULD show markers (frames, contact arrows) — snapshot per env validates markers
+    # The camera drawing the markers shows the frames and the contact arrows in each environment
     for rgb_debug_i in rgb_debug:
         assert rgb_array_to_png_bytes(rgb_debug_i) == png_snapshot
 
@@ -1464,6 +2094,33 @@ def test_rasterizer_env_separate(renderer, png_snapshot, show_viewer, force_show
         env_diff = np.abs(env_rgb[0].astype(np.float32) - env_rgb[1].astype(np.float32))
         assert env_diff.mean() > 5.0, "Per-env renders are too similar — env isolation may be broken"
 
+    # The markers drawn for other contacts, then cleared by a reset that brings back the first state, never show again
+    franka.set_dofs_position(dofs_pos[::-1])
+    for _ in range(2):
+        scene.step()
+    cam_debug.render(rgb=True)
+    scene.reset()
+    franka.set_dofs_position(dofs_pos)
+    scene.step()
+    rgb_debug_reset, *_ = cam_debug.render(rgb=True)
+    assert_equal(rgb_debug_reset, rgb_debug)
+
+    # The contacts of the latest step no longer hold after a reset, so their arrows, cyan and magenta, leave the arm
+    # resting against the ground until the next step, while the frames of the links stay, and the arm in contact with
+    # nothing renders as before.
+    scene.reset(scene.get_state())
+    rgb_debug_hidden, *_ = cam_debug.render(rgb=True)
+    scene.step()
+    rgb_debug_step, *_ = cam_debug.render(rgb=True)
+    arrow_pixel_counts = []
+    for rgb_debug_i in (rgb_debug, rgb_debug_hidden, rgb_debug_step):
+        red, green, blue = np.moveaxis(rgb_debug_i[0], -1, 0)
+        is_arrow = (blue > 120) & (((green > 120) & (red < 60)) | ((red > 120) & (green < 60)))
+        arrow_pixel_counts.append(is_arrow.sum())
+    assert arrow_pixel_counts[0] > 0 and arrow_pixel_counts[1] == 0 and arrow_pixel_counts[2] > 0
+    assert (rgb_debug_hidden[0] != rgb[0]).any(axis=-1).sum() > 1000
+    assert_equal(rgb_debug_hidden[1], rgb_debug[1])
+
 
 @pytest.mark.required
 @pytest.mark.parametrize("renderer_type", [RENDERER_TYPE.RASTERIZER])
@@ -1473,69 +2130,142 @@ def test_rasterizer_sensor_env_spacing_invariance(renderer, context_mode):
         pytest.skip(SKIP_NO_VIEWER)
 
     CAM_RES = (128, 128)
-    N_ENVS = 4
 
-    def build_scene(env_spacing):
-        show_viewer = context_mode == "with_viewer"
-        viewer_options = (
-            gs.options.ViewerOptions(
-                res=CAM_RES,
-                run_in_thread=False,
-            )
-            if show_viewer
-            else None
+    # The sensor renders each environment on its own whatever the setting, which only picks how the scene camera below
+    # renders, so the window keeps the environments side by side
+    scene = gs.Scene(
+        vis_options=gs.options.VisOptions(
+            split_envs=context_mode == "with_scene_camera",
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            res=CAM_RES,
+            run_in_thread=False,
+            camera_pos=(2.0, -2.0, 1.5),
+            camera_lookat=(0.0, 0.0, 0.3),
+            enable_help_text=False,
+        ),
+        renderer=renderer,
+        show_viewer=context_mode == "with_viewer",
+        show_FPS=False,
+    )
+    # The environments are spaced by a length that is no multiple of the 1 m checker tile of the floor, so a floor
+    # pattern anchored to the world rather than to the environment would show in the images. The floors stay clear of
+    # each other and fit in every frame below, as a software renderer misrasterizes geometry outside the frustum.
+    scene.add_entity(
+        gs.morphs.Plane(
+            plane_size=(1.4, 1.4),
+        ),
+    )
+    scene.add_entity(
+        gs.morphs.Mesh(
+            file="meshes/duck.obj",
+            scale=0.02,
+            pos=(0.0, 0.0, 0.05),
+            euler=(90.0, 90.0, 0.0),
+            fixed=True,
+        ),
+    )
+    scene.add_entity(
+        gs.morphs.Box(
+            size=(0.2, 0.2, 0.2),
+            pos=(0.4, 0.3, 0.1),
+            fixed=True,
+        ),
+        surface=gs.surfaces.Default(
+            color=(0.8, 0.2, 0.2),
+        ),
+    )
+    scene.add_entity(
+        gs.morphs.Sphere(
+            radius=0.15,
+            pos=(-0.4, 0.2, 0.15),
+            fixed=True,
+        ),
+        surface=gs.surfaces.Default(
+            color=(0.2, 0.3, 0.9),
+        ),
+    )
+    # The window draws the environments in one shared world, where a point light lights each of them differently, so
+    # its frames are compared under the directional light alone
+    lights = [{"type": "directional", "dir": (-1.0, -1.0, -2.0), "intensity": 3.0}]
+    if context_mode != "with_viewer":
+        lights.append({"type": "point", "pos": (1.0, -1.0, 2.0), "color": (1.0, 0.5, 0.25), "intensity": 5.0})
+    sensor = scene.add_sensor(
+        RasterizerCameraOptions(
+            res=CAM_RES,
+            pos=(2.0, -2.0, 1.5),
+            lookat=(0.0, 0.0, 0.3),
+            fov=40.0,
+            lights=lights,
         )
-        scene = gs.Scene(
-            vis_options=gs.options.VisOptions(
-                env_separate_rigid=True,
-                shadow=False,
-            ),
-            viewer_options=viewer_options,
-            renderer=renderer,
-            show_viewer=show_viewer,
-            show_FPS=False,
+    )
+    if context_mode == "with_scene_camera":
+        cam = scene.add_camera(
+            res=CAM_RES,
+            pos=(2.0, -2.0, 1.5),
+            lookat=(0.0, 0.0, 0.3),
+            fov=40.0,
+            GUI=False,
         )
-        scene.add_entity(
-            gs.morphs.Box(
-                size=(0.2, 0.2, 0.2),
-                pos=(0.5, 0.0, 0.1),
-            )
-        )
-        cam = scene.add_sensor(
-            RasterizerCameraOptions(
-                res=CAM_RES,
-                pos=(1.5, 0.0, 0.5),
-                lookat=(0.5, 0.0, 0.1),
-                fov=60,
-            )
-        )
-        if context_mode == "with_scene_camera":
-            scene.add_camera(
-                res=CAM_RES,
-                pos=(2.0, 0.0, 1.0),
-                lookat=(0.0, 0.0, 0.0),
-                fov=60,
-                GUI=False,
-            )
-        build_kwargs = {"n_envs": N_ENVS}
-        if env_spacing is not None:
-            build_kwargs["env_spacing"] = env_spacing
-        scene.build(**build_kwargs)
-        return scene, cam
+    scene.build(n_envs=2, env_spacing=(2.3, 2.3))
 
-    # Reference: no spacing
-    scene_ref, cam_ref = build_scene(env_spacing=None)
-    img_ref = tensor_to_array(cam_ref.read(envs_idx=0).rgb)
-    scene_ref.destroy()
+    # The environments hold the same state at different places of the grid, so their images must be the same down to
+    # the shading and the shadows, which must show for the comparison to mean anything
+    rgb = sensor.read().rgb
+    assert rgb[0].float().std() > 10.0
+    assert_equal(rgb[0], rgb[1])
+    if context_mode == "with_scene_camera":
+        rgb, *_ = cam.render(rgb=True)
+        assert rgb[0].std() > 10.0
+        assert_equal(rgb[0], rgb[1])
+    if context_mode == "with_viewer":
+        # The window lays the environments out side by side, each on its own floor, so from one viewpoint relative to
+        # each environment it shows the same frame, up to where the shadow map is sampled. The viewpoint faces across
+        # the row of environments, so the neighbour stays out of frame.
+        viewer = scene.visualizer.viewer
+        pyrender_viewer = viewer._pyrender_viewer
+        frames = []
+        for env_offset in scene.envs_offset:
+            viewer.set_camera_pose(pos=(2.8, 0.0, 1.5) + env_offset, lookat=(0.0, 0.0, 0.3) + env_offset)
+            frame, *_ = pyrender_viewer.render_offscreen(
+                pyrender_viewer._camera_node, pyrender_viewer._renderer, rgb=True, depth=False, seg=False, normal=False
+            )
+            frames.append(frame)
+        assert frames[0].std() > 10.0
+        assert_pixel_match(frames[0], frames[1])
 
-    # Test: with spacing
-    scene_test, cam_test = build_scene(env_spacing=(2.0, 2.0))
-    img_test = tensor_to_array(cam_test.read(envs_idx=0).rgb)
-    scene_test.destroy()
 
-    # Per-env sensor images must be invariant to env_spacing — the offset is purely for
-    # visual separation in the interactive viewer and must be transparent to sensors.
-    assert np.abs(img_ref.astype(np.float32) - img_test.astype(np.float32)).mean() < 1.0
+@pytest.mark.required
+@pytest.mark.parametrize("renderer_type", [RENDERER_TYPE.RASTERIZER])
+@pytest.mark.parametrize("n_envs", [0, 2])
+def test_rasterizer_offset_mesh_rotation(renderer, n_envs, offset_box_obj):
+    scene = gs.Scene(
+        renderer=renderer,
+        show_viewer=False,
+    )
+    # The box stands 1 m from the origin of its mesh, so a quarter turn about the vertical axis moves it onto the y
+    # axis. The camera frames it there, far from where it would stand unturned.
+    scene.add_entity(
+        gs.morphs.Mesh(
+            file=offset_box_obj,
+            euler=(0.0, 0.0, 90.0),
+            fixed=True,
+        ),
+        surface=gs.surfaces.Default(
+            color=(1.0, 0.0, 0.0),
+        ),
+    )
+    sensor = scene.add_sensor(
+        RasterizerCameraOptions(
+            res=(64, 64),
+            pos=(0.6, 1.0, 0.8),
+            lookat=(0.0, 1.0, 0.0),
+            fov=40.0,
+        )
+    )
+    scene.build(n_envs=n_envs)
+
+    assert (sensor.read().rgb[..., 28:36, 28:36, 0] > 100).all()
 
 
 @pytest.mark.required
@@ -1562,8 +2292,8 @@ def test_video_recording_lifecycle(tmp_path, monkeypatch, renderer, show_viewer)
     )
     scene.add_entity(
         gs.morphs.Box(
-            pos=(0.0, 0.0, 0.5),
             size=(0.2, 0.2, 0.2),
+            pos=(0.0, 0.0, 0.5),
         ),
     )
     cam = scene.add_camera(
@@ -1648,13 +2378,52 @@ def test_video_recording_lifecycle(tmp_path, monkeypatch, renderer, show_viewer)
 
 @pytest.mark.required
 @pytest.mark.parametrize("renderer_type", [RENDERER_TYPE.RASTERIZER])
-def test_transparent_surfaces_show_what_lies_behind_them(renderer, show_viewer):
-    ALPHA = 0.5
+@pytest.mark.parametrize(
+    "alpha_source, n_envs", [("color", 2), ("image_texture", 2), ("dynamic_texture", 0), ("dynamic_texture", 2)]
+)
+@pytest.mark.parametrize("red_alpha_u8", [0, 128])
+@pytest.mark.parametrize("light_type", ["directional", "point", "spot"])
+def test_surface_opacity_and_transmission(
+    alpha_source, n_envs, red_alpha_u8, light_type, translucent_box_obj, renderer, show_viewer
+):
+    # Alphas that 8-bit texels store exactly, so that every source gives the same opacity
+    RED = (1.0, 0.0, 0.0, red_alpha_u8 / 255)
+    BLUE = (0.0, 0.0, 1.0, 128 / 255)
+    # The linear color of a glass, which lets through that share of each color of the light at each of its faces
+    GLASS_LINEAR = np.array([0.8, 0.4, 0.1])
+    # The dynamic texture of the blue box shows an opaque image in environment 0 when there are several, which the
+    # translucent image of environment 1 must leave as it is
+    blues_color = [BLUE] if alpha_source != "dynamic_texture" or n_envs == 0 else [(0.0, 0.0, 1.0, 1.0), BLUE]
+    blues_alpha = np.array([color[3] for color in blues_color])[:, None]
     RES = 64
     # Wholly inside the field of view, high enough above the pair to project clear of the patch sampled below. Geometry
     # straddling the frustum boundary is misrasterized by software rendering backends, so it stays clear of the edge.
     PARKED = (0.0, 0.0, 1.2)
     CENTRE = slice(RES // 2 - 3, RES // 2 + 3)
+
+    # Lighting the faces that the camera sees head-on keeps them clear of the edge of the shadow of their own box, and
+    # the shadow of each box falls clear of the other box. The point and spot lights stand along the same direction from
+    # the red box, the spot aiming at it, as bright on the slab below it.
+    if light_type == "directional":
+        light = gs.options.vis.DirectionalLight(
+            dir=(-1.0, -1.0, -2.0),
+            color=(1.0, 1.0, 1.0),
+            intensity=5.0,
+        )
+    elif light_type == "point":
+        light = gs.options.vis.PointLight(
+            pos=(3.3, 2.7, 5.9),
+            color=(1.0, 1.0, 1.0),
+            intensity=255.0,
+        )
+    else:
+        light = gs.options.vis.SpotLight(
+            pos=(3.3, 2.7, 5.9),
+            dir=(-1.0, -1.0, -2.0),
+            color=(1.0, 1.0, 1.0),
+            intensity=255.0,
+            cutoff=30.0,
+        )
 
     scene = gs.Scene(
         sim_options=gs.options.SimOptions(
@@ -1662,8 +2431,325 @@ def test_transparent_surfaces_show_what_lies_behind_them(renderer, show_viewer):
             gravity=(0.0, 0.0, 0.0),
         ),
         vis_options=gs.options.VisOptions(
-            shadow=False,
+            # One image per environment, each holding its own pair of boxes
+            split_envs=True,
             # Black leaves each surface worth exactly its own contribution, so the composite below needs no offset
+            background_color=(0.0, 0.0, 0.0),
+            lights=[light],
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(2.5, 0.0, 0.5),
+            camera_lookat=(0.0, 0.0, 0.5),
+        ),
+        renderer=renderer,
+        show_viewer=show_viewer,
+    )
+    # The red box of a dynamic texture shows an opaque variant from build (auto opacity), while the blue one exercises
+    # numeric opacity multiplying RGBA alpha (static image_texture and dynamic_texture at n_envs == 0) and forced
+    # transparent mode preserving per-env dynamic alpha (n_envs == 2).
+    if alpha_source == "color":
+        surfaces = [
+            gs.surfaces.Default(
+                color=color,
+            )
+            for color in (RED, BLUE)
+        ]
+    elif alpha_source == "image_texture":
+        surfaces = [
+            gs.surfaces.Default(
+                opacity=opacity,
+                diffuse_texture=gs.textures.ImageTexture(
+                    image_array=np.array([[color]]),
+                ),
+            )
+            for color, opacity in ((RED, 1.0), ((*BLUE[:3], 160 / 255), 0.8))
+        ]
+    else:
+        surfaces = [
+            gs.surfaces.Default(
+                opacity=opacity,
+                diffuse_texture=gs.textures.DynamicTexture(
+                    resolution=(4, 4),
+                    variants=tuple(gs.textures.ColorTexture(color=color) for color in colors),
+                    is_batched=is_batched,
+                ),
+            )
+            for colors, is_batched, opacity in (
+                ((RED[:3], RED), False, 1.0),
+                ((BLUE[:3],), True, 0.8 if n_envs == 0 else "transparent"),
+            )
+        ]
+    # A slab receiving the shadow of the red box, wholly in view of every camera: software rendering backends
+    # misrasterize geometry straddling the edge of the view
+    scene.add_entity(
+        morph=gs.morphs.Box(
+            size=(0.4, 0.4, 0.02),
+            pos=(0.35, -0.25, 0.1),
+            fixed=True,
+        ),
+        surface=gs.surfaces.Rough(
+            color=(0.3, 0.3, 0.3),
+        ),
+    )
+    # Same size and lined up along the axis the camera sits on, so that the nearer one covers the farther one
+    red = scene.add_entity(
+        gs.morphs.Mesh(
+            file=translucent_box_obj,
+            pos=(0.6, 0.0, 0.5),
+            scale=0.5,
+        ),
+        surface=surfaces[0],
+    )
+    blue = scene.add_entity(
+        gs.morphs.Mesh(
+            file=translucent_box_obj,
+            pos=(-0.6, 0.0, 0.5),
+            scale=0.5,
+        ),
+        surface=surfaces[1],
+    )
+    # An opaque box of the size of the red one, forced opaque over a translucent asset or dynamic texture so that it
+    # casts the darkest shadow and blocks what lies behind it whatever its alpha
+    occluder_surface = (
+        gs.surfaces.Default(
+            opacity="opaque",
+            diffuse_texture=gs.textures.DynamicTexture(
+                resolution=(4, 4),
+                variants=(
+                    gs.textures.ColorTexture(
+                        color=RED,
+                    ),
+                ),
+                is_batched=True,
+            ),
+        )
+        if alpha_source == "dynamic_texture"
+        else gs.surfaces.Default(
+            opacity="opaque",
+        )
+    )
+    occluder = scene.add_entity(
+        gs.morphs.Mesh(
+            file=translucent_box_obj,
+            pos=PARKED,
+            scale=0.5,
+        ),
+        surface=occluder_surface,
+    )
+    # A glass box of the size of the red one
+    glass = scene.add_entity(
+        morph=gs.morphs.Box(
+            size=(0.2, 0.2, 0.2),
+            pos=PARKED,
+        ),
+        surface=gs.surfaces.Glass(
+            color=tuple(1.055 * GLASS_LINEAR ** (1.0 / 2.4) - 0.055),
+        ),
+    )
+    cam = scene.add_camera(
+        res=(RES, RES),
+        pos=(2.5, 0.0, 0.5),
+        lookat=(0.0, 0.0, 0.5),
+    )
+    # Looking at the shadow of the red box on the slab
+    cam_floor = scene.add_camera(
+        res=(RES, RES),
+        pos=(0.4, -1.1, 0.7),
+        lookat=(0.4, -0.2, 0.11),
+    )
+    scene.build(n_envs=n_envs)
+    # The red box of a dynamic texture is drawn opaque first, then shows its translucent variant
+    if alpha_source == "dynamic_texture":
+        cam_floor.render()
+        red.set_texture(variant=1)
+
+    def centre_patch(pos_red, pos_blue):
+        red.set_pos(pos_red)
+        blue.set_pos(pos_blue)
+        scene.step()
+        rgb, *_ = cam.render()
+        return tensor_to_array(rgb)[..., CENTRE, CENTRE, :].mean(axis=(-3, -2))
+
+    # Where the two overlap, the near surface composites over whatever the far one left, so the pair is worth the near
+    # one plus what survives of the far one. A far surface painted before the near one keeps that contribution; painted
+    # afterwards it fails the depth test and vanishes, leaving the near box alone.
+    patch_red = centre_patch((0.6, 0.0, 0.5), PARKED)
+    if alpha_source == "dynamic_texture":
+        # When n_envs == 0, opacity=0.8 multiplies the batched RGBA alpha (160/255 * 0.8 == 128/255 == BLUE[3])
+        blue.set_texture((*BLUE[:3], 160 / 255) if n_envs == 0 else blues_color)
+        occluder.set_texture(RED)
+    patch_blue = centre_patch(PARKED, (-0.6, 0.0, 0.5))
+    patch_pair = centre_patch((0.6, 0.0, 0.5), (-0.6, 0.0, 0.5))
+    assert_allclose(patch_pair, patch_red + (1.0 - RED[3]) * patch_blue, atol=1.0)
+
+    # Rendering the same scene again gives the same image, whichever order two surfaces at the same depth end up in
+    rgb, *_ = cam.render()
+    assert_equal(cam.render()[0], rgb)
+
+    # Bringing the blue box in front of the red one swaps which of the two composites over the other
+    patch_blue_ahead = centre_patch(PARKED, (1.2, 0.0, 0.5))
+    patch_pair_swapped = centre_patch((0.6, 0.0, 0.5), (1.2, 0.0, 0.5))
+    assert_allclose(patch_pair_swapped, patch_blue_ahead + (1.0 - blues_alpha) * patch_red, atol=1.0)
+
+    # Crossing the camera over to the other side reverses which one is in front just the same
+    cam.set_pose(pos=(-2.5, 0.0, 0.5), lookat=(0.0, 0.0, 0.5))
+    patch_red_across = centre_patch((0.6, 0.0, 0.5), PARKED)
+    patch_blue_across = centre_patch(PARKED, (-0.6, 0.0, 0.5))
+    patch_pair_across = centre_patch((0.6, 0.0, 0.5), (-0.6, 0.0, 0.5))
+    assert_allclose(patch_pair_across, patch_blue_across + (1.0 - blues_alpha) * patch_red_across, atol=1.0)
+
+    # A surface forced opaque blocks what lies behind it whatever the alpha of its asset or dynamic texture
+    occluder.set_pos((-0.6, 0.0, 0.5))
+    patch_occluder = centre_patch(PARKED, PARKED)
+    assert_equal(centre_patch(PARKED, (0.6, 0.0, 0.5)), patch_occluder)
+    occluder.set_pos(PARKED)
+
+    # Each face of a translucent color blocks the share of the light that its alpha covers, its shadow ranging from none
+    # when transparent to that of an opaque box of the same shape, and tints the rest by its linear color as much as its
+    # alpha covers. The light crosses the two faces of the box, and the shares hold in linear light.
+    def floor_patch(pos_red, pos_occluder):
+        # The scene is rendered as it stands when no position is given
+        if pos_red is not None:
+            red.set_pos(pos_red)
+            occluder.set_pos(pos_occluder)
+            scene.step()
+        rgb = tensor_to_array(cam_floor.render()[0])[..., CENTRE, CENTRE, :].mean(axis=(-3, -2)) / 255.0
+        return np.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4)
+
+    blue.set_pos(PARKED)
+    floor_lit = floor_patch(PARKED, PARKED)
+    floor_dark = floor_patch(PARKED, (0.6, 0.0, 0.5))
+    floor_shadowed = floor_patch((0.6, 0.0, 0.5), PARKED)
+    red_passed = ((1.0 - RED[3]) * ((1.0 - RED[3]) + RED[3] * np.array(RED[:3]))) ** 2
+    assert_allclose((floor_lit - floor_shadowed) / (floor_lit - floor_dark), 1.0 - red_passed, atol=0.02)
+
+    # The shadow of a dynamic texture follows the variant shown, as soon as it is shown
+    if alpha_source == "dynamic_texture":
+        red.set_texture(variant=0)
+        assert_allclose(floor_patch(None, None), floor_dark, atol=0.02)
+        red.set_texture(variant=1)
+        assert_allclose(floor_patch(None, None), floor_shadowed, atol=0.02)
+
+    # Each of the two faces of a glass box lets through each color of the light as its linear color gives, less what its
+    # interface reflects head-on, which its index of refraction gives
+    glass.set_pos((0.6, 0.0, 0.5))
+    floor_glass = floor_patch(PARKED, PARKED)
+    f0 = ((glass.surface.ior - 1.0) / (glass.surface.ior + 1.0)) ** 2
+    transmitted = ((1.0 - f0) * GLASS_LINEAR) ** 2
+    assert_allclose((floor_lit - floor_glass) / (floor_lit - floor_dark), 1.0 - transmitted, atol=0.02)
+
+
+@pytest.mark.required
+@pytest.mark.parametrize("renderer_type", [RENDERER_TYPE.RASTERIZER])
+def test_debug_view_collision_geom_shadows(renderer, show_viewer):
+    RES = 64
+    CENTRE = slice(RES // 2 - 3, RES // 2 + 3)
+    # Out of view, its shadow off the slab
+    PARKED = (1.5, 0.0, 0.5)
+
+    scene = gs.Scene(
+        vis_options=gs.options.VisOptions(
+            debug=True,
+            lights=[
+                gs.options.vis.DirectionalLight(
+                    dir=(-1.0, 0.0, -1.0),
+                    color=(1.0, 1.0, 1.0),
+                    intensity=5.0,
+                ),
+            ],
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(-0.5, -2.0, 2.0),
+            camera_lookat=(-0.2, 0.0, 0.3),
+        ),
+        renderer=renderer,
+        show_viewer=show_viewer,
+    )
+    # A slab receiving the shadows, wholly in view of the cameras: software rendering backends misrasterize geometry
+    # straddling the edge of the view
+    scene.add_entity(
+        morph=gs.morphs.Box(
+            size=(0.3, 0.3, 0.02),
+            pos=(-0.5, 0.2, -0.01),
+            fixed=True,
+        ),
+        surface=gs.surfaces.Rough(
+            color=(0.3, 0.3, 0.3),
+        ),
+    )
+    # A sphere drawn as the scene looks, and a larger box drawn by the debug views, at the same place
+    sphere = scene.add_entity(
+        gs.morphs.Sphere(
+            radius=0.1,
+            pos=PARKED,
+            fixed=True,
+            collision=False,
+        ),
+    )
+    box = scene.add_entity(
+        gs.morphs.Box(
+            size=(0.6, 0.6, 0.6),
+            pos=PARKED,
+            fixed=True,
+            visualization=False,
+        ),
+    )
+    # Looking down at a patch of the slab that the shadow of the box covers and that of the sphere leaves out, with the
+    # sphere and the box out of view
+    cam = scene.add_camera(
+        res=(RES, RES),
+        pos=(-0.5, 0.2, 3.0),
+        lookat=(-0.5, 0.2, 0.0),
+        up=(0.0, 1.0, 0.0),
+        fov=8,
+    )
+    cam_debug = scene.add_camera(
+        res=(RES, RES),
+        pos=(-0.5, 0.2, 3.0),
+        lookat=(-0.5, 0.2, 0.0),
+        up=(0.0, 1.0, 0.0),
+        fov=8,
+        debug=True,
+    )
+    scene.build()
+
+    # The view of the scene as it looks renders first, whose shadow map the debug view must not reuse
+    floors = []
+    for pos in (PARKED, (0.0, 0.0, 0.5)):
+        sphere.set_pos(pos)
+        box.set_pos(pos)
+        scene.step()
+        floors.append([tensor_to_array(c.render()[0])[CENTRE, CENTRE].mean(axis=(0, 1)) for c in (cam, cam_debug)])
+    (floor_lit, floor_debug_lit), (floor, floor_debug) = floors
+    # The shadow of the box darkens the patch in the debug view alone, the sphere leaving it lit in the other one
+    assert_allclose(floor, floor_lit, atol=1.0)
+    assert (floor_debug < 0.5 * floor_debug_lit).all()
+
+
+@pytest.mark.required
+@pytest.mark.parametrize("renderer_type", [RENDERER_TYPE.RASTERIZER])
+def test_glass_tint(renderer, show_viewer):
+    TINT = (1.0, 0.6, 0.3)
+    IOR = 1.8
+    RES = 64
+    # An alpha that 8-bit texels store exactly
+    VEIL_ALPHA = 128 / 255
+    PARKED = (0.0, 0.0, 1.2)
+    CENTRE = slice(RES // 2 - 3, RES // 2 + 3)
+
+    scene = gs.Scene(
+        sim_options=gs.options.SimOptions(
+            gravity=(0.0, 0.0, 0.0),
+        ),
+        sph_options=gs.options.SPHOptions(
+            particle_size=0.02,
+            lower_bound=(0.3, 1.2, 0.2),
+            upper_bound=(0.9, 1.8, 0.8),
+        ),
+        vis_options=gs.options.VisOptions(
+            # The shadow of a transparent surface on the board behind it would darken the board in the composite only
+            shadow=False,
+            split_envs=True,
             background_color=(0.0, 0.0, 0.0),
         ),
         viewer_options=gs.options.ViewerOptions(
@@ -1673,59 +2759,401 @@ def test_transparent_surfaces_show_what_lies_behind_them(renderer, show_viewer):
         renderer=renderer,
         show_viewer=show_viewer,
     )
-    # Same size and lined up along the axis the camera sits on, so that the nearer one covers the farther one
-    red = scene.add_entity(
-        gs.morphs.Box(
+    # A glass box, a liquid drawn with the surface of water by default, and a half-covering transmissive box, each with
+    # a camera looking through it
+    glass = scene.add_entity(
+        morph=gs.morphs.Box(
+            size=(0.5, 0.5, 0.5),
             pos=(0.6, 0.0, 0.5),
-            size=(0.2, 0.2, 0.2),
         ),
-        surface=gs.surfaces.Default(
-            color=(1.0, 0.0, 0.0, ALPHA),
+        surface=gs.surfaces.Glass(
+            color=TINT,
+            ior=IOR,
         ),
     )
-    blue = scene.add_entity(
-        gs.morphs.Box(
+    liquid = scene.add_entity(
+        morph=gs.morphs.Box(
+            size=(0.4, 0.4, 0.4),
+            pos=(0.6, 1.5, 0.5),
+        ),
+        material=gs.materials.SPH.Liquid(
+            sampler="regular",
+        ),
+    )
+    veil = scene.add_entity(
+        morph=gs.morphs.Box(
+            size=(0.5, 0.5, 0.5),
+            pos=(0.6, -1.5, 0.5),
+        ),
+        surface=gs.surfaces.BSDF(
+            color=TINT,
+            opacity=VEIL_ALPHA,
+            ior=IOR,
+            specular_trans=1.0,
+        ),
+    )
+    board = scene.add_entity(
+        morph=gs.morphs.Box(
+            size=(0.5, 0.5, 0.5),
             pos=(-0.6, 0.0, 0.5),
-            size=(0.2, 0.2, 0.2),
+        ),
+        surface=gs.surfaces.Rough(
+            color=(0.5, 0.5, 0.5),
+        ),
+    )
+    cam_glass, cam_liquid, cam_veil = (
+        scene.add_camera(
+            res=(RES, RES),
+            pos=(2.5, cam_y, 0.5),
+            lookat=(0.0, cam_y, 0.5),
+        )
+        for cam_y in (0.0, 1.5, -1.5)
+    )
+    scene.build(n_envs=2)
+
+    def centre_patch(cam, pos_board, show_surfaces):
+        board.set_pos(pos_board)
+        glass.set_pos((0.6, 0.0, 0.5) if show_surfaces else PARKED)
+        veil.set_pos((0.6, -1.5, 0.5) if show_surfaces else (0.0, -1.5, 1.2))
+        if show_surfaces:
+            liquid.activate()
+        else:
+            liquid.deactivate()
+        scene.step()
+        rgb, *_ = cam.render()
+        return tensor_to_array(rgb)[..., CENTRE, CENTRE, :].mean(axis=(-3, -2))
+
+    # Seen head-on, each face of a transparent surface reflects the share of the light that its index of refraction
+    # gives, and lets the rest through tinted by its color. The near and the far faces each scale the sRGB values of the
+    # background by the encoding of that transmittance, over the share of the face that its opacity covers.
+    for cam, cam_y, surface, tint, coverage in (
+        (cam_glass, 0.0, glass.surface, TINT, 1.0),
+        (cam_liquid, 1.5, liquid.surface, liquid.surface.texture.color, 1.0),
+        (cam_veil, -1.5, veil.surface, TINT, VEIL_ALPHA),
+    ):
+        patch_alone = centre_patch(cam, PARKED, show_surfaces=True)
+        patch_board = centre_patch(cam, (-0.6, cam_y, 0.5), show_surfaces=False)
+        patch_pair = centre_patch(cam, (-0.6, cam_y, 0.5), show_surfaces=True)
+        f0 = ((surface.ior - 1.0) / (surface.ior + 1.0)) ** 2
+        tint = np.array(tint)
+        transmittance = (1.0 - f0) * np.where(tint <= 0.04045, tint / 12.92, ((tint + 0.055) / 1.055) ** 2.4)
+        transmittance = np.where(
+            transmittance <= 0.0031308, 12.92 * transmittance, 1.055 * transmittance ** (1.0 / 2.4) - 0.055
+        )
+        transmittance = 1.0 - coverage + coverage * transmittance
+        assert_allclose(patch_pair, patch_alone + transmittance**2 * patch_board, atol=0.5)
+
+
+@pytest.mark.required
+@pytest.mark.parametrize("renderer_type", [RENDERER_TYPE.RASTERIZER])
+@pytest.mark.parametrize("roughness", [0.04, 1.0])
+def test_plane_reflection(roughness, renderer, show_viewer):
+    RED = 0.8
+    AMBIENT = 0.5
+    RES = 256
+    CENTRE = slice(RES // 2 - 3, RES // 2 + 3)
+
+    scene = gs.Scene(
+        vis_options=gs.options.VisOptions(
+            # The shadow of the box would darken the floor along with its mirror image
+            shadow=False,
+            plane_reflection=True,
+            background_color=(0.0, 0.0, 0.0),
+            # Under a uniform light alone, every face of a dielectric shows its linear color scaled by that light
+            ambient_light=(AMBIENT, AMBIENT, AMBIENT),
+            lights=[],
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(0.0, -1.0, 1.0),
+            camera_lookat=(0.0, 0.0, 0.0),
+        ),
+        renderer=renderer,
+        show_viewer=show_viewer,
+    )
+    # A floor and a box wholly in view of the camera and of its mirror image, since a software renderer misdraws
+    # geometry that leaves the view
+    scene.add_entity(
+        morph=gs.morphs.Plane(
+            plane_size=(0.4, 0.4),
         ),
         surface=gs.surfaces.Default(
-            color=(0.0, 0.0, 1.0, ALPHA),
+            color=(0.0, 0.0, 0.0),
+            roughness=roughness,
+        ),
+    )
+    # The camera sees the face of the box that looks back along the view direction mirrored by the floor
+    box = scene.add_entity(
+        morph=gs.morphs.Box(
+            size=(0.6, 0.6, 0.6),
+            pos=(0.0, 1.6, 1.4),
+            fixed=True,
+        ),
+        surface=gs.surfaces.Default(
+            color=(RED, 0.0, 0.0),
         ),
     )
     cam = scene.add_camera(
         res=(RES, RES),
-        pos=(2.5, 0.0, 0.5),
-        lookat=(0.0, 0.0, 0.5),
+        pos=(0.0, -1.0, 1.0),
+        lookat=(0.0, 0.0, 0.0),
     )
     scene.build()
 
-    def centre_patch(pos_red, pos_blue):
-        red.set_pos(pos_red)
-        blue.set_pos(pos_blue)
-        scene.step()
-        rgb, *_ = cam.render()
-        return tensor_to_array(rgb)[CENTRE, CENTRE].reshape(-1, 3).mean(axis=0)
+    def floor_patch():
+        rgb = tensor_to_array(cam.render()[0])[CENTRE, CENTRE] / 255.0
+        return np.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4).mean(axis=(0, 1))
 
-    # Where the two overlap, the near surface composites over whatever the far one left, so the pair is worth the near
-    # one plus what survives of the far one. A far surface painted before the near one keeps that contribution; painted
-    # afterwards it fails the depth test and vanishes, leaving the near box alone.
-    patch_red = centre_patch((0.6, 0.0, 0.5), PARKED)
-    patch_blue = centre_patch(PARKED, (-0.6, 0.0, 0.5))
-    patch_pair = centre_patch((0.6, 0.0, 0.5), (-0.6, 0.0, 0.5))
-    assert_allclose(patch_pair, patch_red + (1.0 - ALPHA) * patch_blue, atol=1.0)
+    floor_mirrored = floor_patch()
+    box.set_pos((50.0, 1.6, 1.4))
+    floor_alone = floor_patch()
 
-    # Rendering the same scene again gives the same image, whichever order two surfaces at the same depth end up in
-    rgb, *_ = cam.render()
-    assert_equal(cam.render()[0], rgb)
+    # The floor adds the mirror image of the scene in linear light, weighted by the share of the light that a
+    # dielectric surface of that roughness reflects at the view angle (the analytical fit of its environment BRDF)
+    nv = np.cos(np.pi / 4)
+    env_r = roughness * np.array([-1.0, -0.0275, -0.572, 0.022]) + np.array([1.0, 0.0425, 1.04, -0.04])
+    env_a = min(env_r[0] ** 2, 2.0 ** (-9.28 * nv)) * env_r[0] + env_r[1]
+    env_ab = np.array([-1.04, 1.04]) * env_a + env_r[2:]
+    reflectance = 0.04 * env_ab[0] + env_ab[1]
+    radiance = AMBIENT * ((RED + 0.055) / 1.055) ** 2.4
+    assert_allclose(floor_mirrored - floor_alone, (reflectance * radiance, 0.0, 0.0), atol=1e-4)
 
-    # Bringing the blue box in front of the red one swaps which of the two composites over the other
-    patch_blue_ahead = centre_patch(PARKED, (1.2, 0.0, 0.5))
-    patch_pair_swapped = centre_patch((0.6, 0.0, 0.5), (1.2, 0.0, 0.5))
-    assert_allclose(patch_pair_swapped, patch_blue_ahead + (1.0 - ALPHA) * patch_red, atol=1.0)
 
-    # Crossing the camera over to the other side reverses which one is in front just the same
-    cam.set_pose(pos=(-2.5, 0.0, 0.5), lookat=(0.0, 0.0, 0.5))
-    patch_red_across = centre_patch((0.6, 0.0, 0.5), PARKED)
-    patch_blue_across = centre_patch(PARKED, (-0.6, 0.0, 0.5))
-    patch_pair_across = centre_patch((0.6, 0.0, 0.5), (-0.6, 0.0, 0.5))
-    assert_allclose(patch_pair_across, patch_blue_across + (1.0 - ALPHA) * patch_red_across, atol=1.0)
+@pytest.mark.required
+@pytest.mark.parametrize("renderer_type", [RENDERER_TYPE.RASTERIZER])
+def test_normal_map(renderer, show_viewer):
+    TILT = np.deg2rad(40.0)
+    AZIMUTH = np.deg2rad(30.0)
+    RES = 64
+    CENTRE = slice(RES // 2 - 4, RES // 2 + 4)
+
+    scene = gs.Scene(
+        vis_options=gs.options.VisOptions(
+            # A light coming from aside shades a surface differently for every direction its normal tilts towards
+            lights=[
+                gs.options.vis.DirectionalLight(
+                    dir=(-0.3, 0.5, -1.0),
+                    color=(1.0, 1.0, 1.0),
+                    intensity=3.0,
+                ),
+            ],
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(0.0, -3.0, 2.0),
+            camera_lookat=(0.0, 0.0, 0.0),
+        ),
+        renderer=renderer,
+        show_viewer=show_viewer,
+    )
+    # A floor whose normal map holds a normal tilted by TILT towards its texture axes u and v, which run along x and y,
+    # its components from -1 to 1 encoded from 0 to 255, and a floor tilted by as much
+    tilt_uv = np.sin(TILT) * np.array([np.cos(AZIMUTH), np.sin(AZIMUTH)])
+    normal_rgb = np.round((np.array([*tilt_uv, np.cos(TILT)]) + 1.0) * 127.5).astype(np.uint8)
+    for x, normal, normal_texture in (
+        (
+            -1.0,
+            (0.0, 0.0, 1.0),
+            gs.textures.ImageTexture(image_array=np.tile(normal_rgb, (4, 4, 1)), encoding="linear"),
+        ),
+        (1.0, (*tilt_uv, np.cos(TILT)), None),
+    ):
+        scene.add_entity(
+            morph=gs.morphs.Plane(
+                pos=(x, 0.0, 0.0),
+                normal=normal,
+                plane_size=(1.0, 1.0),
+            ),
+            surface=gs.surfaces.Rough(
+                color=(0.6, 0.6, 0.6),
+                normal_texture=normal_texture,
+            ),
+        )
+    # Each floor wholly in view of its camera, since a software renderer misdraws geometry that leaves the view
+    cam_mapped, cam_tilted = (
+        scene.add_camera(
+            res=(RES, RES),
+            pos=(x, 0.0, 2.0),
+            lookat=(x, 0.0, 0.0),
+            up=(0.0, 1.0, 0.0),
+            fov=40,
+        )
+        for x in (-1.0, 1.0)
+    )
+    scene.build()
+
+    patch_mapped, patch_tilted = (
+        tensor_to_array(cam.render()[0])[CENTRE, CENTRE].mean(axis=(0, 1)) for cam in (cam_mapped, cam_tilted)
+    )
+    assert_allclose(patch_mapped, patch_tilted, atol=2.0)
+
+
+@pytest.mark.required
+@pytest.mark.parametrize("renderer_type", [RENDERER_TYPE.RASTERIZER])
+def test_occlusion_map(renderer, show_viewer):
+    AMBIENT = 0.2
+    RES = 64
+    CENTRE = slice(RES // 2 - 4, RES // 2 + 4)
+
+    scene = gs.Scene(
+        vis_options=gs.options.VisOptions(
+            ambient_light=(AMBIENT, AMBIENT, AMBIENT),
+            lights=[
+                gs.options.vis.DirectionalLight(
+                    dir=(0.0, 0.0, -1.0),
+                    color=(1.0, 1.0, 1.0),
+                    intensity=1.0,
+                ),
+            ],
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(0.0, -3.0, 2.0),
+            camera_lookat=(0.0, 0.0, 0.0),
+        ),
+        renderer=renderer,
+        show_viewer=show_viewer,
+    )
+    # A white floor whose occlusion map hides it from the ambient light, and the same floor without it
+    for x, occlusion_texture in (
+        (-1.0, gs.textures.ImageTexture(image_array=np.zeros((4, 4), np.uint8), encoding="linear")),
+        (1.0, None),
+    ):
+        scene.add_entity(
+            morph=gs.morphs.Plane(
+                pos=(x, 0.0, 0.0),
+                plane_size=(1.0, 1.0),
+            ),
+            surface=gs.surfaces.Rough(
+                color=(1.0, 1.0, 1.0),
+                occlusion_texture=occlusion_texture,
+            ),
+        )
+    # Each floor wholly in view of its camera, since a software renderer misdraws geometry that leaves the view
+    cam_occluded, cam_lit = (
+        scene.add_camera(
+            res=(RES, RES),
+            pos=(x, 0.0, 2.0),
+            lookat=(x, 0.0, 0.0),
+            up=(0.0, 1.0, 0.0),
+            fov=40,
+        )
+        for x in (-1.0, 1.0)
+    )
+    scene.build()
+
+    # The floors take the same light from the lamp, seen from the same view, while the occluded one loses the ambient
+    # light that its white surface diffuses
+    patch_occluded, patch_lit = (
+        tensor_to_array(cam.render()[0])[CENTRE, CENTRE] / 255.0 for cam in (cam_occluded, cam_lit)
+    )
+    radiance_occluded, radiance_lit = (
+        np.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4).mean(axis=(0, 1))
+        for rgb in (patch_occluded, patch_lit)
+    )
+    assert_allclose(radiance_lit - radiance_occluded, AMBIENT, tol=2e-3)
+
+
+@pytest.mark.required
+@pytest.mark.parametrize("renderer_type", [RENDERER_TYPE.RASTERIZER])
+def test_fisheye_camera(renderer, show_viewer):
+    CAM_POS = np.array((0.0, 0.0, 1.0))
+    DIST = 2.0
+    RADIUS = 0.2
+
+    scene = gs.Scene(
+        vis_options=gs.options.VisOptions(
+            segmentation_level="entity",
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(-4.0, -4.0, 4.0),
+            camera_lookat=(0.0, 0.0, 1.0),
+        ),
+        renderer=renderer,
+        show_viewer=show_viewer,
+    )
+    # Spheres seen at an angle theta from the line of sight of the cameras and an azimuth phi around it, in the frame of
+    # OpenCV, which looks along +x of the world with its y axis down the image
+    spheres_angle = np.deg2rad(((0.0, 0.0), (50.0, 30.0), (80.0, 200.0), (120.0, 100.0), (160.0, 300.0)))
+    theta, phi = spheres_angle.T
+    rays_cv = np.stack((np.sin(theta) * np.cos(phi), np.sin(theta) * np.sin(phi), np.cos(theta)), axis=-1)
+    spheres_pos = CAM_POS + DIST * rays_cv @ np.array(((0.0, -1.0, 0.0), (0.0, 0.0, -1.0), (1.0, 0.0, 0.0)))
+    spheres = [
+        scene.add_entity(
+            gs.morphs.Sphere(
+                radius=RADIUS,
+                pos=sphere_pos,
+            ),
+        )
+        for sphere_pos in spheres_pos
+    ]
+    # The calibration of a fisheye lens at a quarter of its resolution, which sees about 90 degrees on either side, and
+    # an equidistant fisheye seeing all around it. A camera sensor sees through the same lens, its view drawn.
+    lens = gs.options.FisheyeLens(
+        intrinsics=((132.94, 0.0, 203.87), (0.0, 132.91, 156.44), (0.0, 0.0, 1.0)),
+        distortion=(0.0320, 0.00347, 0.000385, -0.000154),
+    )
+    cam_calibrated = scene.add_camera(
+        res=(408, 316),
+        pos=CAM_POS,
+        lookat=CAM_POS + (1.0, 0.0, 0.0),
+        lens=lens,
+    )
+    cam_sensor = scene.add_sensor(
+        RasterizerCameraOptions(
+            res=(408, 316),
+            pos=CAM_POS,
+            lookat=CAM_POS + (1.0, 0.0, 0.0),
+            lens=lens,
+            near=0.1,
+            far=20.0,
+            draw_debug=True,
+        )
+    )
+    cam_equidistant = scene.add_camera(
+        model="fisheye",
+        res=(256, 256),
+        pos=CAM_POS,
+        lookat=CAM_POS + (1.0, 0.0, 0.0),
+        fov=360.0,
+    )
+    scene.build()
+
+    entities_seg_idx = {entity_idx: seg_idx for seg_idx, entity_idx in scene.segmentation_idx_dict.items()}
+    for cam, spheres_drawn in ((cam_calibrated, spheres[:3]), (cam_equidistant, spheres)):
+        _, depth, seg, _ = cam.render(rgb=False, depth=True, segmentation=True)
+        points, _ = cam.render_pointcloud()
+        (fx, _, cx), (_, fy, cy), _ = cam.intrinsics
+        k1, k2, k3, k4 = cam.distortion
+        for sphere, sphere_pos, (theta, phi) in zip(spheres_drawn, spheres_pos, spheres_angle):
+            # The pixel holding the centre of the sphere, whose ray reaches the sphere at its radius from the centre, up
+            # to the offset of the centre of the pixel and the facets of the mesh of the sphere
+            theta_d = theta * (1.0 + k1 * theta**2 + k2 * theta**4 + k3 * theta**6 + k4 * theta**8)
+            u, v = int(fx * theta_d * np.cos(phi) + cx), int(fy * theta_d * np.sin(phi) + cy)
+            assert seg[v, u] == entities_seg_idx[sphere.idx]
+            assert_allclose(depth[v, u], DIST - RADIUS, atol=5e-3)
+            assert_allclose(np.linalg.norm(points[v, u] - sphere_pos), RADIUS, atol=5e-3)
+
+    # The corners of the image of the equidistant fisheye lie beyond the rays pointing backwards, which no ray reaches
+    _, depth, seg, _ = cam_equidistant.render(rgb=False, depth=True, segmentation=True)
+    assert_equal(seg[[0, 0, -1, -1], [0, -1, 0, -1]], 0)
+    assert_allclose(depth[[0, 0, -1, -1], [0, -1, 0, -1]], cam_equidistant.far, tol=1e-5)
+
+    # The sensor renders what the camera does, up to the precision of its pose, and its view reaches the ray of the
+    # corner of the image farthest from the principal point, between its clipping distances
+    rgb, *_ = cam_calibrated.render(rgb=True)
+    assert_allclose(cam_sensor.read().rgb, rgb, atol=2)
+    (markers,) = scene.sim.render_context.get_markers()
+    verts = tensor_to_array(markers.geometries[1].verts)
+    assert_allclose(np.linalg.norm(verts, axis=-1).max(), 20.0, tol=1e-5)
+    _, corners_angle = gu.fisheye_pixels_to_rays(
+        np.array(((0.0, 0.0), (408.0, 0.0), (0.0, 316.0), (408.0, 316.0))),
+        (132.94, 132.91, 203.87, 156.44),
+        lens.distortion,
+    )
+    verts_angle = np.arctan2(np.linalg.norm(verts[:, :2], axis=-1), -verts[:, 2])
+    assert_allclose(verts_angle.max(), corners_angle.max(), tol=1e-5)
+
+    # The frustum of the camera bends as its view does, reaching the same ray at its far clipping distance
+    frustum = scene.draw_debug_frustum(cam_calibrated)
+    verts = tensor_to_array(frustum.geometries[0].verts)
+    verts_far = verts[np.linalg.norm(verts, axis=-1) > 0.999 * cam_calibrated.far]
+    verts_far_angle = np.arctan2(np.linalg.norm(verts_far[:, :2], axis=-1), -verts_far[:, 2])
+    assert_allclose(verts_far_angle.max(), corners_angle.max(), tol=1e-5)

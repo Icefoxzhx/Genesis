@@ -1,5 +1,576 @@
 # Genesis Release Note
 
+## 1.6.0
+
+This release brings significant performance gains for the Rigid solver on both GPU and CPU. The Newton constraint solver no longer hits a steep performance cliff on large contact islands on GPU, convex collision detection is up to 30% faster with half the GJK memory on GPU, and branched kinematic trees with many contacts scale much better on CPU. It also speeds up interactive scene reloads and trajectory recording, alongside reliability fixes across collision detection, differentiable simulation, hibernation, resets, and checkpoints.
+
+### Breaking / Changing
+
+* [FEATURE] Add DiffuseSurface with static opacity modes and dynamic texture opacity overrides. (@duburcqa) (#4097)
+
+### New Features
+
+* Support per-environment contact queries via 'envs_idx' in 'get_contacts'. (@duburcqa) (#4089)
+
+### Bug Fixes
+
+* Fix warm-started MPR staying trapped on non-minimal contact normals. (@duburcqa) (#4083)
+* Fix spurious deep contacts on grazing offset geoms under GJK collision. (@duburcqa) (#4080)
+* Fix contact gradients of geoms resting nearly flat on a plane. (@duburcqa) (#4084)
+* Fix missing and inaccurate gradients in differentiable rigid and implicit FEM solvers. (@duburcqa) (#4086)
+* Fix rigid getters returning stale state after setters modify hibernated entities. (@Milotrince) (#4072)
+* Fix hibernated entities not waking when child links move. (@duburcqa) (#4100, #4102)
+* Fix partial resets affecting unrelated environments. (@duburcqa) (#4091)
+* Fix runtime weld and screw constraints mismatching across resets and checkpoints. (@duburcqa) (#4092)
+* Fix solver error flags lost on state restore or hidden by per-step partial resets on GPU. (@duburcqa) (#4100)
+* Fix unnecessary GPU sync after single-environment setter calls. (@duburcqa) (#4076)
+* Fix missing source asset provenance for MJCF meshes specified with relative paths. (@alelievr) (#4101)
+
+### Miscellaneous
+
+* Speed up rigid Newton solver for large contact islands on GPU. (@duburcqa) (#4078, #4079)
+* Speed up rigid solver for branched kinematic trees with many contacts on CPU. (@duburcqa) (#4090)
+* Speed up rigid steps by computing link net contact forces lazily. (@duburcqa) (#4089)
+* Speed up rigid convex collision detection and halve GJK collider memory on GPU. (@duburcqa) (#4080)
+* Speed up rigid broadphase on GPU. (@duburcqa) (#4077)
+* Speed up interactive scene reloads and neutral self-collision filtering. (@duburcqa) (#4071)
+* Speed up trajectory recording and reduce file size when updating model parameters. (@duburcqa) (#4093)
+
+## 1.5.1
+
+This release brings a major visual overhaul to the rasterizer while making it faster and adding richer debug views. Scene export and trajectory recording now cover all entity types. Terrain collision has been reworked to fix drifting, chattering, and sinking. On the performance side, differentiable rigid simulation is ~1.8x faster, scene resets and contact queries are faster and free of GPU syncs, and migrating to Quadrants 1.5.0 cuts compilation time by up to 30% across the board.
+
+### Breaking / Changing
+
+* [FEATURE] Render metals, glass, water and transparent shadows in the rasterizer. (@duburcqa) (#3943)
+* [BUG FIX] Fix geoms drifting, rocking, oscillating, chattering or sinking on terrain. (@Milotrince, @duburcqa) (#3998, #4015, #4036, #4038)
+
+### New Features
+
+* Improve floor reflections and point-light shadows in the rasterizer. (@duburcqa) (#3944)
+* Add spot lights, normal maps and occlusion maps to the rasterizer. (@duburcqa) (#3954)
+* Add fisheye cameras to the rasterizer. (@duburcqa) (#3957)
+* Add contact island and hibernation visualization in the debug view. (@duburcqa) (#3364)
+* Show collision mesh edges and applied external forces in the debug view. (@duburcqa) (#4025, #4039, #4045)
+* Add circular arrows for external torques, IMU gyroscopes, and contact friction torques. (@duburcqa) (#4046, #4048)
+* Support scene export and trajectory recording for all entities. (@Milotrince) (#3598, #3859)
+* Add sensors through the entity or link they belong to. (@duburcqa) (#3989, #3990)
+* Select joints, DOFs and kinematic paths with smart indices. (@duburcqa) (#3993, #4005)
+* Add capsule and ellipsoid primitive morphs. (@Milotrince) (#4033)
+
+### Bug Fixes
+
+* Fix smooth primitives sinking too deep into non-convex meshes. (@duburcqa) (#4013)
+* Fix meshes losing contacts on CUDA in fp64. (@duburcqa) (#4023)
+* Fix spurious deep contacts causing objects to jump under GJK collision. (@duburcqa) (#4028)
+* Fix edge cases in capsule-capsule collision detection. (@Milotrince) (#4043)
+* Fix broken watertightness and convexity of small capsules. (@duburcqa) (#4059)
+* Fix rigid constraint solver warm-start breaking contact island isolation. (@duburcqa) (#4035)
+* Fix NaN in elliptic friction cone under tangential underflow in fp32. (@Milotrince) (#4041)
+* Fix NaN divergence in elliptic-cone constraint solves under stiff contact. (@duburcqa) (#4057, #4064)
+* Fix rigid model setters breaking differentiable rollouts and unify friction accessors. (@duburcqa) (#4065)
+* Fix non-refreshable getters returning None when querying unmodified environments. (@duburcqa) (#3994)
+* Fix upside-down height fields when sampling Y-up terrain meshes. (@sudongtan) (#3982)
+* Fix terrain generation failing with fewer than 4 coarse random uniform samples. (@eust-w) (#3934)
+* Fix missing joint drives when loading single-DOF USD generic joints. (@jeongseok-meta) (#3903)
+* Fix spikes and kinks on the visual mesh of MPM and PBD entities. (@duburcqa) (#3947)
+* Fix SPH liquid starting inside a coupled rigid body failing on CPU. (@duburcqa) (#4063)
+* Fix particle overflow, reset, and foam emission bugs in particle emitters and samplers. (@singhharsh1708) (#3742)
+* Fix stale camera renders on Metal and render passes disagreeing along edges. (@duburcqa) (#3922)
+* Fix non-deterministic rendering on macOS. (@duburcqa) (#3935)
+* Fix objects behind transparent texels being hidden in the rasterizer. (@Kashu7100) (#3924)
+* Fix debug and regular views casting shadows from each other's meshes. (@duburcqa) (#4007)
+* Fix z-fighting between collinear contact normal and force arrows. (@duburcqa) (#4054)
+* Fix viewer overlay crashing with latest imgui-bundle. (@hughperkins) (#3988)
+* Fix mouse drag spring scaling when dragging articulated entities. (@duburcqa) (#4003)
+* Fix adding sensors failing when options hold native renderer assets. (@duburcqa) (#4000)
+* Fix plot recorders failing on exit. (@singhharsh1708) (#3930)
+* Fix 'inv_T' failing on batches of homogeneous transforms. (@MohammadHijjawi97) (#3866)
+
+### Miscellaneous
+
+* Speed up compilation and differentiable steps by upgrading Quadrants to 1.5.0. (@hughperkins) (#3931, #3932, #3991)
+* Speed up small GPU loops by sizing their grid to two waves of the device. (@duburcqa) (#3945)
+* Speed up rasterizer cameras and the interactive viewer. (@duburcqa) (#3936, #3960)
+* Speed up scene reset by reducing Python overhead and avoiding GPU syncs. (@duburcqa) (#4049)
+* Speed up repeated and padded 'get_contacts' queries. (@duburcqa) (#4021, #4053)
+* Speed up the backward pass of differentiable rigid simulation. (@duburcqa) (#3926)
+* Speed up and fix edge cases in inverse kinematics. (@Milotrince) (#3857)
+* Speed up the coupling of SPH liquids with decomposed rigid geoms. (@duburcqa) (#3968)
+* Speed up 'transform_by_quat' on torch tensors. (@Kashu7100) (#3913)
+* Support switching performance mode dynamically in the same process. (@duburcqa) (#4062)
+* Require torch 2.11 on AMD GPU. (@duburcqa) (#3921)
+* Fix loop serialization warnings when building rigid scenes. (@duburcqa) (#4006)
+* Keep contact arrows legible on slender and small links. (@duburcqa) (#4027)
+* Always clear contacts and constraints during rigid state restore. (@duburcqa) (#3995)
+* Add lazy cleanup of stale cache and input quantities. (@duburcqa) (#4026, #4029, #4031)
+* Expose original asset provenance of rigid geometries. (@duburcqa) (#3999, #4002)
+* Add MPM muscle group coloring in the debug view and clean up legacy helpers and unused API. (@Milotrince, @duburcqa) (#3927, #3965)
+* Disable cache when sampling a point cloud with no seed. (@Revinand) (#3848)
+
+## 1.5.0
+
+This release adds support for dynamic visual textures, useful for applications ranging from animated screens to painting. It also improves support for third-party rendering backends by providing an efficient interoperability layer with a stable API and protocol. Finally, setter calls between steps are much cheaper because stale derived quantities are refreshed lazily when read.
+
+### Breaking / Changing
+
+* [FEATURE] Add debug view mode and dynamic vertices of visual geoms. (@duburcqa) (#3849)
+* [MISC] Interpret unset or zero effort in URDF as unbounded. (@jih0-kim) (#3503)
+
+### New Features
+
+* Add support of dynamic visual texture. (@Milotrince) (#3828⁠)
+
+### Bug fixes
+
+* Fix polar decomposition returning a reflection for matrices of negative det. (@duburcqa) (#3856)
+* Fix decimating a mesh with duplicate faces. (@realquantumcookie) (#3491)
+* Fix liquid scenes hanging on macOS in the debug view. (@duburcqa) (#3860)
+* Fix the gradient of the orientation set on a fixed-base entity. (@duburcqa) (#3867)
+* Fix debug mode leaking its settings of torch into later sessions. (@duburcqa) (#3869)
+* Fix mesh caches breaking across dependency versions. (@Milotrince) (#3672)
+* Fix animation frame timing and drop moviepy. (@Milotrince) (#3858)
+* Fix crashes on arrays loaded from the on-disk mesh caches. (@Milotrince) (#3874)
+* Fix recorders raising at exit after stop_recording. (@b84330808) (#3905)
+* Fix thin-lens cameras ignoring their focal length. (@duburcqa) (#3870)
+* Fix force fields ignoring their direction or deactivation, and activate them once created. (@MohammadHijjawi97) (#3486)
+* Fix USD parsing of angular joint stiffness and damping. (@jeongseok-meta) (#3872)
+* Fix creating a surface from an emission read from an HDR file. (@duburcqa) (#3915)
+
+### Miscellaneous
+
+* Fix type checkers unable to resolve genesis dtypes. (@Milotrince) (#3645)
+* Migrate examples and tests off deprecated visual options. (@duburcqa) (#3855)
+* Keep the poses of fixed root links apart from the link poses derived from the state. (@duburcqa) (#3862)
+* Add support of draw_debug for camera sensors. (@duburcqa) (#3868)
+* Let solver getters return a view on request. (@duburcqa) (#3909)
+* Refresh stale derived quantities lazily as they are read. (@duburcqa) (#3863)
+
+## 1.4.7
+
+This release keeps polishing our non-rigid solvers and couplers. Multi-physics simulation should be faster and more reliable with a much reduced memory footprint. All solvers are now fully deterministic in `gs.init(use_deterministic_algorithms=True)` mode, at the cost of about a 15% speed drop.
+
+### New Features
+
+* Support joint equalities without second joint in SAPCoupler. (@jeetrex17) (#3333)
+* Support kinematic chains of any length in SAPCoupler. (@duburcqa) (#3804)
+* Add entity spec with options per link, geom and vertex. (@Milotrince) (#3628)
+
+### Bug fixes
+
+* Fix FEM damping dragging bodies moved by pinned vertices. (@duburcqa) (#3807)
+* Fix FEM implicit solves stopping early on stiff or heavy scenes. (@duburcqa) (#3805)
+* Fix FEM entities sinking through the floor when using vertex floor contact with SAP coupler. (@duburcqa) (#3750)
+* Fix FEM soft vertex constraints with the explicit solver. (@duburcqa) (#3751)
+* Fix FEM Newton iterations ignoring their convergence threshold. (@duburcqa) (#3801)
+* Fix FEM crash when rendering with split environments. (@duburcqa) (#3833)
+* Fix FEM explicit stable Neo-Hookean being too soft. (@duburcqa) (#3791)
+* Fix bodies sinking into pinned FEM vertices with SAP coupler. (@duburcqa) (#3799)
+* Fix MPM particles attached to a moving link lagging behind it. (@duburcqa) (#3752)
+* Fix MPM held particles depending on particle order. (@duburcqa) (#3775)
+* Fix SPH liquids compressing far below their rest volume. (@duburcqa) (#3755)
+* Fix SPH liquids seeping into rigid bodies and pushing on them with the wrong force. (@duburcqa) (#3778)
+* Fix SPH liquids flowing through FEM entities. (@duburcqa) (#3763)
+* Fix SPH particles squeezed through rigid surfaces under resting bodies. (@duburcqa) (#3783)
+* Fix SPH liquids flowing through fixed bodies moved after the build. (@duburcqa) (#3795)
+* Fix SPH viscosity losing momentum and inviscid liquids failing to build. (@duburcqa) (#3806)
+* Fix SAP coupler crashing or silently ignoring weld and connect equalities. (@duburcqa) (#3774)
+* Fix SAP coupler on heterogeneous entities and scenes without rigid dofs. (@duburcqa) (#3781)
+* Fix SAP coupler ignoring the contact torques of free bodies. (@duburcqa) (#3782)
+* Fix SAP overflow errors on piles of soft bodies. (@duburcqa) (#3800)
+* Fix SAP coupler overflowing on dense FEM meshes. (@duburcqa) (#3794)
+* Fix SAP leaving light bodies unsolved next to large corrections. (@duburcqa) (#3820)
+* Make SAP contact stiffness independent of the mesh resolution. (@duburcqa) (#3785)
+* Fix masked resetting of SAP on CPU. (@duburcqa) (#3825)
+* Fix welds and screws added after the build being ignored by SAP coupler. (@duburcqa) (#3810)
+* Fix the stiffness of FEM-FEM contacts with the SAP coupler. (@duburcqa) (#3757)
+* Fix partial reset and hybrid entities with rigid-MPM coupling. (@duburcqa) (#3758)
+* Fix IPC coupling force on rigid links summed over substeps. (@duburcqa) (#3789)
+* Fix SDF grid of thin-walled non-convex meshes being sized from a biased wall thickness. (@duburcqa) (#3815)
+* Fix 'get_AABB' returning lagging or even empty boxes. (@duburcqa) (#3773)
+* Fix kernel caching of the legacy coupler, MPM, sensors and rigid queries. (@duburcqa) (#3818)
+* Fix MJCF welds, connects and screw constraints misplacing off-center free bodies. (@duburcqa) (#3812)
+* Fix regression causing GPU sync in case of masked resets. (@duburcqa) (#3817)
+* Fix crash when adding an entity with tiny or degenerate convex geoms. (@duburcqa) (#3824)
+* Fix watertighten wrap resolution of meshes smaller than 10 cm. (@duburcqa) (#3826)
+* Fix crash when building a camera bound to one env with split_envs. (@Hadrien-Cornier) (#3540)
+* Fix batch renderer returning None for an output rendered twice. (@duburcqa) (#3852)
+* Fix crashes using scene objects before build or after destroy. (@duburcqa) (#3831)
+
+### Miscellaneous
+
+* Speed up the implicit FEM solver. (@duburcqa) (#3759)
+* Speed up SPH liquids by up to 25% with batched scenes. (@duburcqa) (#3798)
+* Speed up the SAP coupler at small batch sizes. (@duburcqa) (#3793)
+* Speed up the SAP solve with a contact-aware rigid preconditioner. (@duburcqa) (#3796)
+* Speed up FEM self-contact detection of SAPCoupler. (@duburcqa) (#3803)
+* Speed up hydroelastic contacts and ray casts. (@duburcqa) (#3771)
+* Speed up scenes with several hybrid entities. (@duburcqa) (#3772)
+* Speed up loading URDF assets whose meshes share textures. (@Milotrince) (#3823)
+* Speed up loading URDF assets by loading mesh files once. (@b84330808) (#3839)
+* Reduce memory footprint and build time of SPH liquids bounded by large fixed bodies. (@duburcqa) (#3809)
+* Reduce the memory footprint of differentiable MPM and FEM scenes. (@duburcqa) (#3760)
+* Make SAP coupler faster, deterministic and fp32 compatible. (@duburcqa) (#3762)
+* Add support for deterministic mode to MPM solver. (@duburcqa) (#3767)
+* Add support for deterministic mode to coupling rigid vs SPH or MPM. (@duburcqa) (#3776)
+* Fix SAP solves running to the iteration cap when FEM and rigid bodies are not in contact. (@duburcqa) (#3811)
+* Fix Genesis failing to import when matplotlib is not installed. (@duburcqa) (#3832)
+* Avoid GPU sync when setting indexed entries of masked environments. (@duburcqa) (#3837)
+* Declare the error and checkpoint support of every solver and coupler. (@duburcqa) (#3766)
+* Cache the compiled SAP coupler kernels across runs. (@duburcqa) (#3813)
+* List the failing environments in solver error messages. (@duburcqa) (#3840)
+* Refine SDF grid of thin convex geoms. (@duburcqa) (#3822)
+
+## 1.4.6
+
+This release polishes our non-rigid solvers (mainly FEM, but also MPM, and PBD) and couplers. Differentiable simulation has also been greatly improved. It is now natively compatible with torch, while running about x3 faster and extended to support more setters and physics. Beyond that, the simulation is running faster than ever across all solvers, batch sizes and backends. Notably, the rigid solver and implicit FEM solver are now running multiple times faster for small batch sizes on GPU.
+
+### Breaking
+
+* [MISC] Replace the hardcoded floor of SAP and FEM with the rigid ground plane. (@duburcqa) (#3708)
+* [MISC] Speed up the implicit FEM solver by up to 1.5x with half the memory. (@duburcqa) (#3718)
+
+### New Features
+
+* Support gradients wrt PD control targets and through the dof force getters. (@duburcqa) (#3642)
+* Support level-set reconstruction, foam, physics-based sampling and hybrid entities on every platform. (@duburcqa) (#3654)
+* Support diff sim of FEM entities with the implicit solver. (@duburcqa) (#3738)
+* Support midpoint integration with diff sim. (@duburcqa) (#3601)
+
+### Bug Fixes
+
+* Fix hibernated free links losing contact forces. (@Milotrince) (#3594)
+* Fix links not waken up after deleting constraint or moving anchor link. (@Milotrince) (#3620)
+* Fix objects resting on a cylinder cap jittering. (@duburcqa) (#3600)
+* Stabilize contact pruning near symmetric support patches. (@duburcqa) (#3604)
+* Fix rigid contacts too soft when another solver sets a shorter substep. (@duburcqa) (#3711)
+* Fix setters raising in diff sim when zero-copy is unavailable. (@duburcqa) (#3639)
+* Fix diff sim failing to compile and inaccurate deformable materials in fp64. (@duburcqa) (#3681)
+* Fix misplaced and missing contacts between flat faces in diff sim. (@duburcqa) (#3729)
+* Fix zero gradient through joints at rest in diff sim. (@duburcqa) (#3720)
+* Fix contact gradients of spheres, capsules and grazing planes. (@duburcqa) (#3625, #3737)
+* Fix gradient computations when calling setters mid-rollout. (@duburcqa) (#3601)
+* Fix particle simulations not reproducible on GPU. (@duburcqa) (#3665)
+* Fix DFSPH liquids falling with twice the gravity. (@duburcqa) (#3663)
+* Fix DFSPH pressure pulsing between substeps and depending on the batch size. (@duburcqa) (#3735)
+* Fix MPM particles attached to a rigid link diverging with stiff springs. (@duburcqa) (#3679)
+* Fix diverging MPM simulation spreading 'nan' instead of halting. (@duburcqa) (#3680)
+* Fix FEM vertices attached to a rotated link jumping away from it. (@duburcqa) (#3662)
+* Fix segfault of FEM entities coupled with MPM or rigid bodies when leaving the grid or diverging. (@duburcqa) (#3664)
+* Fix FEM simulation silently returning NaN when it diverges. (@duburcqa) (#3666)
+* Fix FEM vertices attached to a rigid link lagging behind or not following it. (@duburcqa) (#3677)
+* Fix implicit FEM results not deterministic on GPU. (@duburcqa) (#3719)
+* Fix FEM entities in contact with rigid geoms settling differently on GPU with the legacy coupler. (@duburcqa) (#3724)
+* Fix free FEM bodies drifting on their own under the explicit solver. (@duburcqa) (#3727)
+* Fix FEM muscle actuation ignored by the implicit solver. (@duburcqa) (#3739)
+* Fix FEM entities simulated with the material model of another entity. (@duburcqa) (#3744)
+* Fix material parameters losing precision in fp64 simulations. (@duburcqa) (#3722)
+* Fix SAP coupler crashing on fixed rigid entities and FEM vertices missing moved targets. (@duburcqa) (#3678)
+* Fix SAP coupler failing to compile with batched link info. (@duburcqa) (#3715)
+* Fix joint equality constraints ignored by SAP coupler if no contact. (@duburcqa) (#3726)
+* Fix meshes referencing files outside their folder failing to load. (@Milotrince) (#3596)
+* Keep MJCF collision bitmasks as authored when the file excludes body pairs. (@duburcqa) (#3704)
+* Fix traj replay of scenes with entities loaded from in-memory URDF. (@duburcqa) (#3602)
+* Make the signed distance fields of meshes reproducible. (@duburcqa) (#3659)
+* Fix memory leak when building several scenes in one process. (@duburcqa) (#3655)
+* Fix crash of the threaded viewer when its scene is rebuilt or destroyed. (@duburcqa) (#3658)
+* Fix threaded viewer stalling the simulation while dragging a body or recording. (@duburcqa) (#3661)
+* Fix camera videos missing frames on macOS. (@duburcqa) (#3667)
+* Fix subprocesses failing and native output leaking on Windows. (@duburcqa) (#3688)
+* Fix unpickling a scene on Python 3.14. (@duburcqa) (#3712)
+* Fix kernel recompilation and memory reallocation when per-env poses split a static raycast BVH. (@duburcqa) (#3706)
+* Fix various edge-cases in geometry helpers. (@Milotrince) (#3709)
+* Fix PNG export of 1-channel depth images. (@guptaishaan) (#3609)
+
+### Miscellaneous
+
+* Speed up the constraint solver on GPU. (@duburcqa) (#3607)
+* Speed up noslip friction. (@duburcqa) (#3610)
+* Speed up the mass matrix solves and the incremental constraint factor update. (@duburcqa) (#3613)
+* Speed up collision detection of convex geoms whose bounding boxes overlap without contact. (@duburcqa) (#3612)
+* Speed up and reduce memory footprint of building terrains. (@Kashu7100) (#3606)
+* Speed up collision detection against terrains on GPU. (@duburcqa) (#3617)
+* Speed up compilation of non-convex collision detection on CPU. (@duburcqa) (#3633)
+* Speed up CPU simulation by storing the data of each environment contiguously. (@duburcqa) (#3705)
+* Speed up the implicit FEM solver by up to 2x with small batches. (@duburcqa) (#3736)
+* Speed up FEM and particle steps and resets by fusing fills. (@duburcqa) (#3723)
+* Speed up differentiable simulation. (@duburcqa) (#3630)
+* Speed up deduplicating integer rows. (@Milotrince) (#3621)
+* Reduce memory footprint of diff sim for implicit FEM. (@duburcqa) (#3741)
+* Reduce host memory of scenes whose geoms share a texture. (@Kashu7100) (#3674)
+* Remove mostly broken stable-fluid solver. (@duburcqa) (#3691)
+* Upgrade to quadrants 1.4.0. (@hughperkins) (#3684)
+* Drop support of Python 3.10. (@duburcqa) (#3653)
+* Drop support of Python 3.11. (@duburcqa) (#3660)
+* Support Python 3.14. (@duburcqa) (#3689, #3690)
+
+## 1.4.5
+
+The release significantly rigid body simulation for scenes with fine convex decomposition or non-convex geometries. Besides, the overhead of trajectory recording has been dramatically reduced (<20% in most cases). Finally, caching has been improved across the board, avoiding recompilation more reliably and reloading assets much faster.
+
+### Breaking
+
+* [BUG FIX] Support plain torch tensors and closed-loop policies in differentiable simulation. (@Kashu7100) (#3586)
+* [MISC] Get rid of custom Genesis tensor used for differentiable simulation. (@duburcqa) (#3592)
+
+### New Features
+
+* Add analytical screw constraints between links at runtime. (@Milotrince) (#3511)
+
+### Bug Fixes
+
+* Fix the incremental Hessian update of the rigid constraint solver on AMDGPU.  (@yugeng-tju) (#3537)
+* Fix scene build and shared memory occupancy model on AMD GPUs. (@LuoShaoyinn) (#3545)
+* Fix random crash on CUDA when rebuilding a scene with the viewer open. (@duburcqa) (#3553)
+* Fix rendered views depending on the precision of the simulation. (@duburcqa) (#3571)
+* Fix flickering of the ground plane texture. (@duburcqa) (#3576)
+* Fix rigid simulation crashing or hanging on AMD RDNA4 GPUs. (@duburcqa) (#3580)
+* Fix wrong armature handling for hibernated links. Speed up the rigid simulation on GPU. (@duburcqa) (#3582)
+* Fix setters paced at simulation rate when the interactive viewer is open. (@duburcqa) (#3591)
+* Fall back from MPR to GJK only when MPR fails. (@duburcqa) (#3541)
+* Push MPR contacts along the minimum separation more reliably. (@duburcqa) (#3539)
+* Scale primitive geometry correctly by legacy URDF parser. (@Milotrince) (#3465)
+* Drop torch compile that is causing side-effects without performance benefits. (@duburcqa) (#3527)
+
+### Miscellaneous
+
+* Speed up collision detection on scenes with many collision geometries. (@duburcqa) (#3579)
+* Speed up collision detection of non-convex meshes. (@duburcqa) (#3583, #3584, #3587, #3588)
+* Speed up compilation of rigid collision detection. (@duburcqa) (#3555, #3556)
+* Speed up trajectory recording on CPU and GPU. (@duburcqa) (#3538)
+* Speed up rebuilding a scene from the same assets. (@Milotrince) (#3392)
+* Speed up rebuilding an interactive scene. (@Milotrince) (#3501)
+* Improve contact accuracy and reduce collision overhead. (@duburcqa) (#3546, #3554)
+* Reduce memory footprint of scenes loading the same asset multiple times. (@duburcqa) (#3568)
+* Persistent compiled kernels across sessions. (@duburcqa) (#3551)
+* Record trajectories without stalling the simulation, with the timings of every step. (@duburcqa) (#3528)
+* Support exporting python scalar in checkpoints and trajectories.  (@duburcqa) (#3531)
+* Add new fast trajectory recording mode for batched GPU simulation. (@duburcqa) (#3534)
+* Compute the signed distance field of rigid geoms 8x faster and once per geometry. (@duburcqa) (#3569)
+* Keep the cached data of a scene across an interactive rebuild. (@duburcqa) (#3575)
+* Fix spurious warning on scene reset with threaded recorders. (@Nas01010101) (#3574)
+* Show warning instead of error for build-time checks. (@Milotrince) (#3578)
+
+## 1.4.4
+
+The minor release speeds up rigid body simulation on GPU while significantly improving the robustness of perturbation-based multi-contact without extra runtime cost.
+
+### New Features
+
+* Let heterogeneous entities differ in scale, fixed base pose and joint parameters. (@duburcqa) (#3497)
+
+### Bug Fixes
+
+* Fix convex contact depth, normal and placement errors. (@duburcqa) (#3512, #3513, #3518, #3520, #3521)
+* Fix convex collision detection edge-cases. (@duburcqa) (#3472, #3514, #3517)
+* Fix multiple box-box contacts edge-cases. (@duburcqa) (#3504)
+* Fix non-deterministic GPU simulations. (@duburcqa) (#3510)
+* Fix alpha cutout of masked glTF material. (@kevin9327) (#3341)
+* Fix named terrain cache invalidation when its subterrain parameters change. (@MohammadHijjawi97) (#3456)
+* Fix contact markers frozen in place after a scene reset. (@duburcqa) (#3493)
+
+### Miscellaneous
+
+* Speed up rigid body simulation on GPU. (@duburcqa) (#3458, #3459, #3462, #3470)
+* Reduce the memory footprint of heterogeneous entities. (@duburcqa) (#3488)
+* Allow fast prototyping by dramatically reducing kernel recompilation. (@duburcqa) (#3464)
+* Bound the number of rigid solver compilations across scenes of different sizes. (@duburcqa) (#3461)
+* Support recording numpy scalars to files. (@MohammadHijjawi97) (#3457)
+* Migrate from deprecated TorchScript to torch.compile. (@duburcqa) (#3479)
+* Show the changes made by setters in the interactive viewer right away. (@duburcqa) (#3494)
+
+## 1.4.3
+
+This minor release focuses on improving the simulation speed for non-batch to moderate batch sizes (~4000) while reduce memory usage across the board. Besides, compilation should be up to x3 faster on Windows OS.
+
+### Bug Fixes
+
+* Fix several edge-cases related to glTF parsing. (@kevin9327) (#3342, #3343)
+* Preserve textures when replying trajectories. (@duburcqa) (#3395)
+* Preserve material textures from collision geoms duplicated as visual geoms when parsing MJCF files. (@MohammadHijjawi97) (#3399)
+* Fix 'z_up_to_R' failing when up is omitted. (@Milotrince) (#3396)
+* Fix compilation failure in performance mode on Apple Metal. (@duburcqa) (#3421)
+* Fix SDF boundary visualization. (@MohammadHijjawi97) (#3425)
+* Fix Genesis log messages printed twice when user configures root logging. (@Kashu7100) (#3427)
+* Fix the scan lines of a full-rotation spherical raycast pattern. (@MohammadHijjawi97) (#3424)
+* Fix pose getters not complying with deterministic mode on GPU. (@Milotrince) (#3387)
+* Apply scalar cross-axis coupling to IMU readings. (@cyanseek) (#3436)
+* Record the readings of multi-output sensors like IMUs. (@MohammadHijjawi97) (#3419)
+* Update the camera extrinsics when the camera moves. (@MohammadHijjawi97) (#3418)
+* Fix materials properties defined by TemperatureGrid sensors only applied by the first one. (@Milotrince) (#3439)
+* Fix normalisation of log-scaled depth images. (@jeetrex17) (#3442)
+* Check broad phase pair overflow when hibernation is enabled. (@Milotrince) (#3415)
+
+### Miscellaneous
+
+* Speed up raycasting, tactile sensing and SAP contact queries. (@duburcqa) (#3390)
+* Speed up the center of mass computation on GPU for long kinematic chains. (@duburcqa) (#3405)
+* Speed up multi-contact detection on GPU for scenes with small batch size. (@duburcqa) (#3404)
+* Speed up rigid body simulation on GPU for branched kinematic trees. (@duburcqa) (#3397)
+* Speed up rigid body simulation on GPU when the host launch overhead dominates. (@duburcqa) (#3388, #3394, #3433)
+* Speed up non-batched rigid simulation on GPU. (@duburcqa) (#3438)
+* Reduce the GPU memory footprint of rigid simulation. (@duburcqa) (#3403)
+* Reduce memory usage when using heightfield terrain. (@Kashu7100) (#3378)
+* Stop enforcing torch's global default device and dtype. (@Kashu7100) (#3431)
+* Speed up scene build by caching the description. (@Milotrince) (#3451)
+* Replace the dumb theme with a raw theme that prints plain, compact log lines. (@duburcqa) (#3452)
+* Upgrade to Quadrants 1.3.3. (@hughperkins) (#3407)
+
+## 1.4.2
+
+This release focuses on significantly improving performance on large scale scenes via hibernation. Hibernated islands should do not incure any runtime anymore. Besides, the Signorini contact resolution is in better shape but should still be consider experimental due to convergence issue.
+
+### Bug Fixes
+
+* Fix damped joints injecting energy when the constraint solve exits with a force residual. (@duburcqa) (#3375)
+* More robust convergence of the Signorini contact resolution. (@duburcqa) (#3381, #3382)
+
+### Miscellaneous
+
+* Speed up rigid simulation with hibernation enabled. (@duburcqa) (#3363, #3366, #3367, #3369)
+* Speed up the GPU rigid solver for large contact islands. (@duburcqa) (#3368)
+* Speed up the constraint solver under the elliptic friction cone on GPU. (@duburcqa) (#3380)
+* Make the kinematic tree, rather than the entity, the unit of every rigid solver pass. (@duburcqa) (#3376)
+* Avoid spurious precision-loss warning when building a rigid scene in single precision. (@duburcqa) (#3362)
+* Expose the wall time of each phase of a scene step. (@duburcqa) (#3370)
+
+## 1.4.1
+
+This release focuses on significantly improving performance on large scale scenes for both CPU and GPU. The speed is now slowing down sub-linearly wrt the number of islands on both CPU and GPU, and Jacobi equilibration for imbalanced scenes is much cheaper, and contact-rich scenes are much faster on CPU.
+
+### New Features
+
+* Support MJCF joint equalities without joint2. (@ktyang512) (#3290)
+
+### Bug Fixes
+
+* Decode normalized integer glTF accessors instead of reading their raw values. (@VihaanAgarwal) (#3330)
+* Preserve glTF normals and texture coordinates. (@jeetrex17) (#3323)
+* Honor joint actuator force range for MJCF. (@duburcqa) (#3328)
+* Open an exported scene on any platform and through gs launch. (@duburcqa) (#3340)
+
+### Miscellaneous
+
+* Speed up the constraint solver on multi-island scenes on GPU. (@duburcqa) (#3331, #3347, #3349, #3350, #3352, #3353)
+* Speed up the constraint solver when Jacobi equilibration is active. (@duburcqa) (#3344)
+* Speed up the constraint solver on contact-heavy scenes on CPU. (@duburcqa) (#3345)
+* Speed up noslip stage for small batch size on GPU. (@hughperkins) (#3273)
+* Speed up cameras and the interactive viewer for rasterizer. (@duburcqa) (#3326)
+* Speed up live plot recorders. (@duburcqa) (#3358)
+* Reduce the compilation time of the rigid solver. (@duburcqa) (#3359)
+* Decompose the rigid scene into its maximal kinematic trees. (@duburcqa) (#3356)
+* Support heterogeneous default armature. (@duburcqa) (#3326)
+* Expose entity-level public API for setting dofs limit. (@jeetrex17) (#3348)
+
+## 1.4.0
+
+This release introduces the capability to export a scene plus a complete trajectory as a standalone archive that can be loaded on any machine while ensuring bit-exact replay using `gs replay`. The objective is making bug report much easier in the future. Only the rigid solver is supported for now. Beyond that, the static description of entities is now clearly separated from runtime getters to avoid confusion. Finally, a large number of minor bugs have been fixed, most of them related to asset parsing.
+
+### New Features
+
+* [BREAKING] Support applying an external wrench at any local point on a link. (@Milotrince) (#3143)
+* [BREAKING] Apply morph pose offset to velocity/acceleration getters. (@Milotrince) (#3250)
+* [BREAKING] Share a scene as a file that opens without its assets. (@duburcqa) (#3281, #3288, #3294)
+* Save and restore a built scene in memory. (@duburcqa) (#3309, #3303)
+* Record and replay a trajectory to a file that opens without its assets. (@duburcqa) (#3309)
+
+### Bug Fixes
+
+* Always give recorded videos a valid default filename. (@duburcqa) (#3228)
+* Make successive trajectories bit-identical from the reset onwards. (@duburcqa) (#3230)
+* Support FEM vertex constraints and topology queries in multi-entity scenes. (@jeetrex17) (#3239)
+* Support envs_idx mask in FEM vertex constraints. (@jeetrex17) (#3241)
+* Support broadcasting inverse kinematics targets in batched scenes. (@jeetrex17) (#3247)
+* Fix moving debug objects in batched scenes. (@duburcqa) (#3255)
+* Fix parsing URDF for partially specified dynamics attributes. (@catplotlib) (#3262)
+* Fix multidimensional tensor recording as CSV file. (@CoffeeDrivenCoder) (#3266)
+* Fix 'RigidEntity.plan_path' ignoring runtime joint limits. (@duburcqa) (#3278)
+* Preserve URDF mimic joint relations when scaling robots. (@ktyang512) (#3271)
+* Fix buggy hibernation on GPU and correctly report resting force. (@duburcqa) (#3297)
+* Report a zero velocity for a body that fell asleep. (@duburcqa) (#3300)
+* Fix COM frames of fixed links on aligned bodies breaking thrust points. (@jeetrex17) (#3283)
+* Support offscreen rendering with OSMesa. (@duburcqa) (#3302)
+* Apply MeshSet member poses to sampled particles. (@jeetrex17) (#3305)
+* Keep the authored mass and inertia of fixed links on aligned free bodies. (@duburcqa) (#3304)
+* Recover a usable inertia for URDF links stating a zero mass or inertia. (@Milotrince) (#3261)
+* Leave links fixed to the world out of the potential energy. (@duburcqa) (#3311)
+* Fix dynamics of attached entities and resolve assets identically in every precision. (@duburcqa) (#3311)
+* Fix scaling wrongly applied for in-memory URDF file morph. (@jeetrex17) (#3313)
+* Correct a rigid-PBD attachment over the substep interval rather than the whole step. (@duburcqa) (#3237)
+* Honor the textures of URDF materials. (@duburcqa) (#3319)
+* Fix convex collision detection on geom pairs of very different sizes. (@duburcqa) (#3321)
+
+### Miscellaneous
+
+* [BREAKING] Stop offering a checkpoint that restores a fraction of the state. (@duburcqa) (#3228)
+* [BREAKING] Separate the static description of a rigid entity from its runtime state. (@duburcqa) (#3281)
+* [BREAKING] Read gravity, time and mass from the solver that owns them. (@duburcqa) (#3237)
+* [BREAKING] Register a recorder with 'Scene.add_recorder'. (@duburcqa) (#3309)
+* [BREAKING] Drop the rotation of a recorder's file on reset.(@duburcqa) (#3309)
+* Average the joint-space inertia over every degree of freedom of the scene. (@duburcqa) (#3237)
+* Solve the mass matrix for the active trees of a partly hibernated entity. (@duburcqa) (#3237)
+* Support instantiating solver options before Genesis is initialized. (@duburcqa) (#3281)
+* Let a kinematic entity be attached onto another kinematic one. (@duburcqa) (#3228)
+* Remove dockerfiles. (@duburcqa) (#3227)
+* Support negative indices for env and entity index args. (@jeetrex17) (#3165)
+* Support Inverse Kinematics and Jacobians for any entity unconditionally. (@duburcqa) (#3233)
+* Enable cross-platform window-less offscreen rendering. (@duburcqa) (#3238, #3242)
+* More representative rigid benchmarks suite. (@hughperkins) (#3249, #3260)
+* Add sync-free padded layout to get_contacts. (@hughperkins) (#3253)
+* Speed up raycast BVH rebuild by removing atomic contention in the scene-extent reduction. (@Kashu7100) (#3162)
+* Report baking USD materials failures traceback. (@duburcqa) (#3298)
+
+## 1.3.3
+
+This minor release fixes rigid solver convergence regressions and introduces a new torch-like option 'use_deterministic_algorithms' to ensure bit-exact reproducibility on a given machine. Besides, Mujoco compatibility mode has been improved to now cover native contact patch-based multi-contact (as opposed to the old perturbation-based approach). This experimental feature is now exposed to the user via 'RigidOptions.enable_contact_patch'.
+
+### New Features
+
+* Add bit-exact deterministic simulation mode on a given machine. (@duburcqa) (#3222)
+
+### Bug Fixes
+
+* Keep the contact manifold and the constraint solve consistent across orientations and scales. (@duburcqa) (#3158)
+* Fix physics discrepancy between generic and GPU-only constraint solver implementations. (@duburcqa) (#3218)
+* Fix dropped and backend-dependent contacts under MuJoCo compatibility. (@duburcqa) (#3223)
+
+### Miscellaneous
+
+* Add analytical sphere-sphere collision detection. (@Kashu7100) (#2963)
+* Stricter Mujoco parity under compatibility mode. (@duburcqa) (#3154)
+* Skip already-converged warm-started constraint solves. (@duburcqa) (#3154)
+* Support PyTorch prerelease builds. (@PhysicistJohn) (#3203)
+* Add documentation issue template. (@Milotrince) (#3189)
+* Remove deprecated 'compile_kernels' build arg. (@Milotrince) (#3220)
+* Skip Quadrants memory allocation for inactive solvers. (@Kashu7100) (#3155)
+* Upgrade Quadrants to 1.3.0. (@hughperkins) (#3219)
+
+## 1.3.2
+
+This minor release improves compliance of rigid body simulation wrt the orientation- and scale-based physics invariants, while improving numerical robustness to ill-conditioning for the mass matrix. Besides, the simulation is now fully deterministic on a given machine for both CPU and GPU.
+
+### New Features
+
+* Add method for querying terrain height. (@jeetrex17) (#3128)
+
+### Bug Fixes
+
+* Fix delete weld constraint when not last added dynamic equality. (@jimwang418) (#3123)
+* Fix viewer picking and raycast sensors missing hits. (@duburcqa) (#3147)
+* Fix sensor read delay crash and jitter returning undelayed data. (@Milotrince) (#3188)
+* Preserve authored inertia matrix when center of mass is unspecified. (@eason4kim-rocket) (#3184)
+* Keep rigid body simulation consistent across scene orientations and scales. (@duburcqa) (#3152, #3156, #3194, #3196)
+
+### Miscellaneous
+
+* Cleanup examples for consistency. (@Milotrince) (#3104)
+* Report a clear error when EGL is unavailable for offscreen rendering. (@himanshu748) (#3145)
+* Speed up simulation with IMU sensors. (@duburcqa) (#3149)
+* Share mesh cache between re-exports of the same asset. (@duburcqa) (#3151)
+* Simplify per-step update of temperature sensor. (@duburcqa) (#3153)
+* Speedup scene build by skipping the hollow-geom SDF probe for convex geoms. (@YilingQiao) (#3180)
+* Make GPU-based rigid body simulation deterministic. (@hughperkins) (#3187)
+
 ## 1.3.1
 
 This small release fixes support of the Nyx rendering plugin. Besides, contact normal forces no longer depend on the friction coefficient nor the sliding speed, thanks to the new rigid solver option 'contact_resolution' that bounds friction against the normal force actually developed by the contact.

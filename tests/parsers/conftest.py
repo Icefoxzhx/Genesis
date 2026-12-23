@@ -1,33 +1,36 @@
+import copy
 import io
 import os
 import xml.etree.ElementTree as ET
+from functools import partial, partialmethod
 
-import numpy as np
 import pygltflib
 import pytest
-import trimesh
 from PIL import Image
 
-import genesis as gs
-import genesis.utils.geom as gu
+from ..conftest import lazy_imports
 
-from genesis.utils.misc import get_assets_dir
-
-from ..utils import assert_allclose, assert_equal, get_hf_dataset
-
-try:
+# Imported on first use (see pytest_sessionstart in tests/conftest.py)
+with lazy_imports():
+    import numpy as np
+    import trimesh
     from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics, UsdShade, UsdUtils
 
+    import genesis as gs
+    import genesis.utils.geom as gu
+    from genesis.utils.misc import get_assets_dir
     from genesis.utils.usd import UsdContext
-except ImportError:
-    pass
+
+    from ..utils.assertions import assert_allclose, assert_equal
+    from ..utils.assets import get_hf_dataset
 
 
 @pytest.fixture
 def mesh_path(mesh_file):
     path = os.path.join(get_assets_dir(), mesh_file)
     if not os.path.exists(path):
-        path = os.path.join(get_hf_dataset(pattern=mesh_file), mesh_file)
+        # Fetch the files sharing the name of the mesh, such as the material library of an OBJ
+        path = os.path.join(get_hf_dataset(pattern=f"{os.path.splitext(mesh_file)[0]}.*"), mesh_file)
     return path
 
 
@@ -45,6 +48,13 @@ USD_COLOR_TOL = 1e-07
 
 
 USD_NORMALS_TOL = 1e-02
+
+
+# UsdPhysics declares every joint attribute as single precision, so an anchor, a limit or a drive gain authored in
+# double comes back rounded from a USD file and no parser can recover it. Comparing joints against the model they were
+# authored from is bounded by that rounding, whatever precision the simulation itself runs at, which is why they are
+# the only quantities not held to the session tolerance.
+USD_PHYSICS_TOL = 5e-07
 
 
 def extract_mesh(gs_mesh):
@@ -185,7 +195,7 @@ def check_gs_surfaces(gs_surface1, gs_surface2, material_name):
     check_gs_textures(gs_surface1.emissive_texture, gs_surface2.emissive_texture, 0.0, material_name, "emissive")
 
 
-def to_array(s: str) -> np.ndarray:
+def to_array(s: str) -> "np.ndarray":
     """Convert a string of space-separated floats to a numpy array."""
     return np.array([float(x) for x in s.split()])
 
@@ -215,8 +225,8 @@ def compare_links(compared_links, usd_links, tol):
         err_msg = f"Properties mismatched for link {link_name}"
 
         # Compare link properties
-        assert_allclose(compared_link.pos, usd_link.pos, tol=tol, err_msg=err_msg)
-        assert_allclose(compared_link.quat, usd_link.quat, tol=tol, err_msg=err_msg)
+        assert_allclose(compared_link.desc.pos, usd_link.desc.pos, tol=tol, err_msg=err_msg)
+        assert_allclose(compared_link.desc.quat, usd_link.desc.quat, tol=tol, err_msg=err_msg)
         assert compared_link.is_fixed == usd_link.is_fixed, err_msg
         assert len(compared_link.geoms) == len(usd_link.geoms), err_msg
         assert compared_link.n_joints == usd_link.n_joints, err_msg
@@ -236,17 +246,17 @@ def compare_links(compared_links, usd_links, tol):
         assert compared_parent_name == usd_parent_name, err_msg
 
         # Compare inertial properties if available
-        assert_allclose(compared_link.inertial_pos, usd_link.inertial_pos, tol=tol, err_msg=err_msg)
-        assert_allclose(compared_link.inertial_quat, usd_link.inertial_quat, tol=tol, err_msg=err_msg)
+        assert_allclose(compared_link.desc.inertial_pos, usd_link.desc.inertial_pos, tol=tol, err_msg=err_msg)
+        assert_allclose(compared_link.desc.inertial_quat, usd_link.desc.inertial_quat, tol=tol, err_msg=err_msg)
 
         # Skip mass and inertia checks for fixed links - they're not used in simulation
         if not compared_link.is_fixed:
-            assert_allclose(compared_link.inertial_mass, usd_link.inertial_mass, atol=tol, err_msg=err_msg)
-            assert_allclose(compared_link.inertial_i, usd_link.inertial_i, atol=tol, err_msg=err_msg)
+            assert_allclose(compared_link.desc.mass, usd_link.desc.mass, atol=tol, err_msg=err_msg)
+            assert_allclose(compared_link.desc.inertia, usd_link.desc.inertia, atol=tol, err_msg=err_msg)
 
 
-def compare_joints(compared_joints, usd_joints, tol):
-    """Compare joints between two scenes."""
+def compare_joints(compared_joints, usd_joints):
+    """Compare joints between two scenes, within what UsdPhysics can represent (see USD_PHYSICS_TOL)."""
     # Check number of joints
     assert len(compared_joints) == len(usd_joints)
 
@@ -267,34 +277,33 @@ def compare_joints(compared_joints, usd_joints, tol):
         # Compare joint properties
         assert compared_joint.type == usd_joint.type
         err_msg = f"Properties mismatched for joint type {compared_joint.type}"
+        assert_joint_allclose = partial(assert_allclose, tol=USD_PHYSICS_TOL, err_msg=err_msg)
 
-        assert_allclose(compared_joint.pos, usd_joint.pos, tol=tol, err_msg=err_msg)
-        assert_allclose(compared_joint.quat, usd_joint.quat, tol=tol, err_msg=err_msg)
+        assert_joint_allclose(compared_joint.pos, usd_joint.pos)
+        assert_joint_allclose(compared_joint.quat, usd_joint.quat)
         assert compared_joint.n_qs == usd_joint.n_qs, err_msg
         assert compared_joint.n_dofs == usd_joint.n_dofs, err_msg
 
         # Compare initial qpos
-        assert_allclose(compared_joint.init_qpos, usd_joint.init_qpos, tol=tol, err_msg=err_msg)
+        assert_joint_allclose(compared_joint.init_qpos, usd_joint.init_qpos)
 
         # Skip mass/inertia-dependent property checks for fixed joints - they're not used in simulation
         if compared_joint.type != gs.JOINT_TYPE.FIXED:
             # Compare dof limits
-            assert_allclose(compared_joint.dofs_limit, usd_joint.dofs_limit, tol=tol, err_msg=err_msg)
+            assert_joint_allclose(compared_joint.desc.dofs_limit, usd_joint.desc.dofs_limit)
 
             # Compare dof motion properties
-            assert_allclose(compared_joint.dofs_motion_ang, usd_joint.dofs_motion_ang, tol=tol, err_msg=err_msg)
-            assert_allclose(compared_joint.dofs_motion_vel, usd_joint.dofs_motion_vel, tol=tol, err_msg=err_msg)
-            assert_allclose(compared_joint.dofs_frictionloss, usd_joint.dofs_frictionloss, tol=tol, err_msg=err_msg)
-            assert_allclose(compared_joint.dofs_stiffness, usd_joint.dofs_stiffness, tol=tol, err_msg=err_msg)
-            assert_allclose(compared_joint.dofs_frictionloss, usd_joint.dofs_frictionloss, tol=tol, err_msg=err_msg)
-            assert_allclose(compared_joint.dofs_force_range, usd_joint.dofs_force_range, tol=tol, err_msg=err_msg)
-            assert_allclose(compared_joint.dofs_damping, usd_joint.dofs_damping, tol=tol, err_msg=err_msg)
-            assert_allclose(compared_joint.dofs_armature, usd_joint.dofs_armature, tol=tol, err_msg=err_msg)
+            assert_joint_allclose(compared_joint.desc.dofs_motion_ang, usd_joint.desc.dofs_motion_ang)
+            assert_joint_allclose(compared_joint.desc.dofs_motion_vel, usd_joint.desc.dofs_motion_vel)
+            assert_joint_allclose(compared_joint.desc.dofs_frictionloss, usd_joint.desc.dofs_frictionloss)
+            assert_joint_allclose(compared_joint.desc.dofs_stiffness, usd_joint.desc.dofs_stiffness)
+            assert_joint_allclose(compared_joint.desc.dofs_force_range, usd_joint.desc.dofs_force_range)
+            assert_joint_allclose(compared_joint.desc.dofs_damping, usd_joint.desc.dofs_damping)
+            assert_joint_allclose(compared_joint.desc.dofs_armature, usd_joint.desc.dofs_armature)
 
             # Compare dof control properties
-            assert_allclose(compared_joint.dofs_act_gain, usd_joint.dofs_act_gain, tol=tol, err_msg=err_msg)
-            assert_allclose(compared_joint.dofs_act_bias, usd_joint.dofs_act_bias, tol=tol, err_msg=err_msg)
-            assert_allclose(compared_joint.dofs_force_range, usd_joint.dofs_force_range, tol=tol, err_msg=err_msg)
+            assert_joint_allclose(compared_joint.desc.dofs_act_gain, usd_joint.desc.dofs_act_gain)
+            assert_joint_allclose(compared_joint.desc.dofs_act_bias, usd_joint.desc.dofs_act_bias)
 
 
 def compare_geoms(compared_geoms, usd_geoms, tol):
@@ -324,10 +333,13 @@ def compare_vgeoms(compared_vgeoms, usd_vgeoms, tol):
 
     for compared_vgeom, usd_vgeom in zip(compared_vgeoms_sorted, usd_vgeoms_sorted):
         compared_vgeom_pos, compared_vgeom_quat = gu.transform_pos_quat_by_trans_quat(
-            compared_vgeom.init_pos, compared_vgeom.init_quat, compared_vgeom.link.pos, compared_vgeom.link.quat
+            compared_vgeom.init_pos,
+            compared_vgeom.init_quat,
+            compared_vgeom.link.desc.pos,
+            compared_vgeom.link.desc.quat,
         )
         usd_vgeom_pos, usd_vgeom_quat = gu.transform_pos_quat_by_trans_quat(
-            usd_vgeom.init_pos, usd_vgeom.init_quat, usd_vgeom.link.pos, usd_vgeom.link.quat
+            usd_vgeom.init_pos, usd_vgeom.init_quat, usd_vgeom.link.desc.pos, usd_vgeom.link.desc.quat
         )
         compared_vgeom_T = gu.trans_quat_to_T(compared_vgeom_pos, compared_vgeom_quat)
         usd_vgeom_T = gu.trans_quat_to_T(usd_vgeom_pos, usd_vgeom_quat)
@@ -344,7 +356,7 @@ def compare_vgeoms(compared_vgeoms, usd_vgeoms, tol):
         check_gs_surfaces(compared_vgeom_surface, usd_vgeom_surface, mesh_name)
 
 
-def compare_scene(compared_scene: gs.Scene, usd_scene: gs.Scene, tol: float):
+def compare_scene(compared_scene: "gs.Scene", usd_scene: "gs.Scene", tol: float):
     """Compare structure and data between compared scene and USD scene."""
     compared_entities = compared_scene.entities
     usd_entities = usd_scene.entities
@@ -355,14 +367,14 @@ def compare_scene(compared_scene: gs.Scene, usd_scene: gs.Scene, tol: float):
 
     compared_joints = [joint for entity in compared_entities for joint in entity.joints]
     usd_joints = [joint for entity in usd_entities for joint in entity.joints]
-    compare_joints(compared_joints, usd_joints, tol=tol)
+    compare_joints(compared_joints, usd_joints)
 
     compared_links = [link for entity in compared_entities for link in entity.links]
     usd_links = [link for entity in usd_entities for link in entity.links]
     compare_links(compared_links, usd_links, tol=tol)
 
 
-def compare_mesh_scene(compared_scene: gs.Scene, usd_scene: gs.Scene, tol: float):
+def compare_mesh_scene(compared_scene: "gs.Scene", usd_scene: "gs.Scene", tol: float):
     """Compare mesh data between mesh scene and USD scene."""
     compared_entities = compared_scene.entities
     usd_entities = usd_scene.entities
@@ -373,8 +385,13 @@ def compare_mesh_scene(compared_scene: gs.Scene, usd_scene: gs.Scene, tol: float
 
 def build_mjcf_scene(xml_path: str, scale: float):
     """Build a MJCF scene from its file path."""
-    # Create MJCF scene
-    mjcf_scene = gs.Scene()
+    # The scene is only built to compare the parsed model, which does not depend on collision detection, whose kernels
+    # take most of the time spent building a scene.
+    mjcf_scene = gs.Scene(
+        rigid_options=gs.options.RigidOptions(
+            enable_collision=False,
+        ),
+    )
 
     mjcf_scene.add_entity(
         gs.morphs.MJCF(
@@ -396,23 +413,22 @@ def build_mjcf_scene(xml_path: str, scale: float):
 def build_usd_scene(
     usd_file: str,
     scale: float,
-    vis_mode: str = "collision",
     is_stage: bool = True,
     fixed: bool | None = None,
     show_viewer: bool = False,
 ):
     """Build a USD scene from its file path."""
-    # Create USD scene
+    # See build_mjcf_scene for collision detection.
     scene = gs.Scene(
+        rigid_options=gs.options.RigidOptions(
+            enable_collision=False,
+        ),
         show_viewer=show_viewer,
     )
 
     kwargs = dict(
         morph=gs.morphs.USD(
-            usd_ctx=UsdContext(
-                usd_file,
-                use_bake_cache=False,
-            ),
+            file=usd_file,
             scale=scale,
             fixed=fixed,
             convexify=False,
@@ -423,13 +439,15 @@ def build_usd_scene(
         material=gs.materials.Rigid(
             rho=1000.0,
         ),
-        vis_mode=vis_mode,
     )
 
-    if is_stage:
-        scene.add_stage(**kwargs)
-    else:
-        scene.add_entity(**kwargs)
+    # A stage is read as authored rather than through baked assets an earlier run left on disk
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(UsdContext, "__init__", partialmethod(UsdContext.__init__, use_bake_cache=False))
+        if is_stage:
+            scene.add_stage(**kwargs)
+        else:
+            scene.add_entity(**kwargs)
 
     # Note that it is necessary to build the scene because spatial inertia of some geometries may not be specified.
     # In such a case, it will be estimated from the geometry during build (RigidLink._build to be specific).
@@ -440,7 +458,12 @@ def build_usd_scene(
 
 def build_mesh_scene(mesh_file: str, scale: float):
     """Build a mesh scene from its file path."""
-    mesh_scene = gs.Scene()
+    # See build_mjcf_scene for collision detection.
+    mesh_scene = gs.Scene(
+        rigid_options=gs.options.RigidOptions(
+            enable_collision=False,
+        ),
+    )
     mesh_morph = gs.morphs.Mesh(
         file=mesh_file,
         scale=scale,
@@ -488,25 +511,151 @@ def usd_scene(request, model_name, scale, fixed):
     return build_usd_scene(request.getfixturevalue(model_name), scale=scale, fixed=fixed)
 
 
+def _build_textured_triangle_glb(
+    asset_tmp_path,
+    name,
+    first_attribute,
+    vertex_normal=(1.0, 0.0, 0.0),
+    node_scale=None,
+    primitive_mode=None,
+    node_count=1,
+):
+    """Build a textured triangle with NORMAL or TEXCOORD_0 at accessor zero, returning the glTF document and path.
+
+    Every vertex carries vertex_normal as its authored shading normal, and the node holding the triangle is scaled by
+    node_scale when one is given. The primitive is declared with primitive_mode when one is given, and node_count nodes
+    hold it, each through a mesh of its own."""
+    mesh = trimesh.Trimesh(
+        vertices=[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        faces=[[0, 1, 2]],
+        # Authored shading normals differ from the triangle's geometric normal
+        vertex_normals=[list(vertex_normal)] * 3,
+        visual=trimesh.visual.TextureVisuals(
+            uv=[[0.125, 0.25], [0.375, 0.5], [0.625, 0.75]],
+            material=trimesh.visual.material.PBRMaterial(baseColorTexture=Image.new("RGB", (2, 2), "white")),
+        ),
+        process=False,
+    )
+    path = str(asset_tmp_path / f"{name}.glb")
+    mesh.export(path, include_normals=True)
+    glb = pygltflib.GLTF2().load(path)
+    # The exported node layout depends on the trimesh version, which may nest the mesh node under a mesh-less root
+    i_mesh_node = next(i_node for i_node, node in enumerate(glb.nodes) if node.mesh == 0)
+    mesh_node = glb.nodes[i_mesh_node]
+    siblings_idx = next((node.children for node in glb.nodes if i_mesh_node in node.children), glb.scenes[0].nodes)
+    if node_scale is not None:
+        mesh_node.scale = list(node_scale)
+    primitive = glb.meshes[0].primitives[0]
+    attributes = primitive.attributes
+    accessor = attributes.NORMAL if first_attribute == "NORMAL" else attributes.TEXCOORD_0
+    # Keep the triangle's attribute and index references attached to their data
+    order = [accessor] + [i for i in range(len(glb.accessors)) if i != accessor]
+    glb.accessors = [glb.accessors[i] for i in order]
+    attributes.POSITION = order.index(attributes.POSITION)
+    attributes.NORMAL = order.index(attributes.NORMAL)
+    attributes.TEXCOORD_0 = order.index(attributes.TEXCOORD_0)
+    primitive.indices = order.index(primitive.indices)
+    if primitive_mode is not None:
+        primitive.mode = primitive_mode
+    for i_node in range(1, node_count):
+        # The same primitive on a mesh and node of its own, ten units further along x
+        glb.meshes.append(pygltflib.Mesh(name=f"{glb.meshes[0].name}_{i_node}", primitives=[copy.deepcopy(primitive)]))
+        siblings_idx.append(len(glb.nodes))
+        glb.nodes.append(
+            pygltflib.Node(mesh=i_node, name=f"{mesh_node.name}_{i_node}", translation=[10.0 * i_node, 0.0, 0.0])
+        )
+    return glb, path
+
+
 @pytest.fixture(scope="session")
-def emissive_material_variants_glb(asset_tmp_path):
-    """Path to a GLB with three materials, each on distinct base/emissive texCoord sets: a base-color atlas (red) on
-    texCoord 0 with an emissive atlas on texCoord 1, a flat base color with an emissive atlas on texCoord 1, and a
-    KHR_materials_unlit material whose red base atlas stands in for the unlit imagery. The red base atlas is index 0."""
+def normal_accessor_zero_glb(asset_tmp_path):
+    """Path to a GLB storing the vertex normals of its triangle at accessor zero."""
+    glb, path = _build_textured_triangle_glb(asset_tmp_path, "normal_accessor_zero", first_attribute="NORMAL")
+    glb.save_binary(path)
+    return path
+
+
+@pytest.fixture(scope="session")
+def texcoord_0_accessor_zero_glb(asset_tmp_path):
+    """Path to a GLB storing the first texture coordinate set of its triangle at accessor zero."""
+    glb, path = _build_textured_triangle_glb(asset_tmp_path, "texcoord_0_accessor_zero", first_attribute="TEXCOORD_0")
+    glb.save_binary(path)
+    return path
+
+
+@pytest.fixture(scope="session")
+def texcoord_1_accessor_zero_glb(asset_tmp_path):
+    """Path to a GLB whose base color texture reads the second texture coordinate set, stored at accessor zero."""
+    glb, path = _build_textured_triangle_glb(asset_tmp_path, "texcoord_1_accessor_zero", first_attribute="TEXCOORD_0")
+    primitive = glb.meshes[0].primitives[0]
+    # glTF requires set 0 wherever set 1 exists, so set 1 aliases the accessor of set 0
+    primitive.attributes.TEXCOORD_1 = primitive.attributes.TEXCOORD_0
+    glb.materials[primitive.material].pbrMetallicRoughness.baseColorTexture.texCoord = 1
+    glb.save_binary(path)
+    return path
+
+
+@pytest.fixture(scope="session")
+def material_variants_glb(asset_tmp_path):
+    """Path to a GLB with materials on distinct base/emissive texCoord sets and on every alpha mode, and a triangle
+    carrying all of them but one.
+
+    The first materials are a base-color atlas (red) on texCoord 0 with an emissive atlas on texCoord 1, a flat base
+    color with an emissive atlas on texCoord 1, and a KHR_materials_unlit material whose red base atlas stands in for
+    the unlit imagery. The red base atlas is index 0. Then come a masked, a masked with an alpha factor of 0.6, a
+    blended and an opaque material, on an RGBA atlas whose alpha is a ramp. The triangle holds every material but the
+    unlit one as primitives, with the same texture coordinates stored as float in set 0 and as normalized
+    UNSIGNED_SHORT, an encoding core glTF allows, in set 1."""
     images = []
     for color in (np.array([220, 30, 30], np.uint8), np.array([30, 220, 30], np.uint8)):
         buffer = io.BytesIO()
         Image.fromarray(np.broadcast_to(color, (8, 8, 3)).copy()).save(buffer, format="PNG")
         images.append(buffer.getvalue())
+    rgba = np.full((1, 5, 4), 255, dtype=np.uint8)
+    rgba[..., 3] = (0, 64, 128, 192, 255)
+    buffer = io.BytesIO()
+    Image.fromarray(rgba, mode="RGBA").save(buffer, format="PNG")
+    images.append(buffer.getvalue())
+
+    positions = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+    uvs = np.array([[0.125, 0.25], [0.375, 0.5], [0.625, 0.75]], dtype=np.float32)
+    uvs_uint16 = np.round(uvs * np.iinfo(np.uint16).max).astype(np.uint16)
 
     blob = b""
     buffer_views = []
-    for data in images:
+    for data in (*images, positions.tobytes(), uvs.tobytes(), uvs_uint16.tobytes()):
         blob += b"\x00" * ((4 - len(blob) % 4) % 4)
         buffer_views.append(pygltflib.BufferView(buffer=0, byteOffset=len(blob), byteLength=len(data)))
         blob += data
 
     gltf = pygltflib.GLTF2(
+        scene=0,
+        scenes=[pygltflib.Scene(nodes=[0])],
+        nodes=[pygltflib.Node(mesh=0)],
+        meshes=[
+            pygltflib.Mesh(
+                primitives=[
+                    pygltflib.Primitive(
+                        attributes=pygltflib.Attributes(POSITION=0, TEXCOORD_0=1, TEXCOORD_1=2), material=material
+                    )
+                    for material in (0, 1, 3, 4, 5, 6)
+                ]
+            )
+        ],
+        accessors=[
+            pygltflib.Accessor(
+                bufferView=3,
+                componentType=pygltflib.FLOAT,
+                count=3,
+                type="VEC3",
+                min=positions.min(axis=0).tolist(),
+                max=positions.max(axis=0).tolist(),
+            ),
+            pygltflib.Accessor(bufferView=4, componentType=pygltflib.FLOAT, count=3, type="VEC2"),
+            pygltflib.Accessor(
+                bufferView=5, componentType=pygltflib.UNSIGNED_SHORT, normalized=True, count=3, type="VEC2"
+            ),
+        ],
         materials=[
             pygltflib.Material(
                 pbrMetallicRoughness=pygltflib.PbrMetallicRoughness(
@@ -526,16 +675,104 @@ def emissive_material_variants_glb(asset_tmp_path):
                 ),
                 extensions={"KHR_materials_unlit": {}},
             ),
+            *(
+                pygltflib.Material(
+                    name=name,
+                    pbrMetallicRoughness=pygltflib.PbrMetallicRoughness(
+                        baseColorTexture=pygltflib.TextureInfo(index=2, texCoord=0),
+                        baseColorFactor=[1.0, 1.0, 1.0, alpha_factor],
+                    ),
+                    alphaMode=alpha_mode,
+                    alphaCutoff=alpha_cutoff,
+                )
+                for name, alpha_mode, alpha_cutoff, alpha_factor in (
+                    ("masked", "MASK", 0.6, 1.0),
+                    ("masked_factor", "MASK", 0.5, 0.6),
+                    ("blended", "BLEND", 0.5, 1.0),
+                    ("opaque", "OPAQUE", 0.5, 1.0),
+                )
+            ),
         ],
-        textures=[pygltflib.Texture(source=0), pygltflib.Texture(source=1)],
-        images=[pygltflib.Image(bufferView=i, mimeType="image/png") for i in range(2)],
+        textures=[pygltflib.Texture(source=i) for i in range(3)],
+        images=[pygltflib.Image(bufferView=i, mimeType="image/png") for i in range(3)],
         bufferViews=buffer_views,
         buffers=[pygltflib.Buffer(byteLength=len(blob))],
     )
     gltf.set_binary_blob(blob)
-    path = asset_tmp_path / "emissive_material_variants.glb"
+    path = asset_tmp_path / "material_variants.glb"
     gltf.save_binary(str(path))
     return str(path)
+
+
+@pytest.fixture(scope="session")
+def triangle_strip_nodes_glb(asset_tmp_path):
+    """Path to a GLB with two nodes holding TRIANGLE_STRIP primitives of the same material.
+
+    Sharing the material leaves the node each primitive comes from as the only thing separating the two meshes."""
+    glb, path = _build_textured_triangle_glb(
+        asset_tmp_path,
+        "triangle_strip_nodes",
+        first_attribute="NORMAL",
+        primitive_mode=pygltflib.TRIANGLE_STRIP,
+        node_count=2,
+    )
+    glb.save_binary(path)
+    return path
+
+
+@pytest.fixture(scope="session")
+def non_uniform_node_scale_glb(asset_tmp_path):
+    """Path to a GLB whose node scales its triangle by a different factor along each axis.
+
+    The authored normals point diagonally, so the inverse transpose of that scale, which normals map through, tilts
+    them differently than the scale itself would."""
+    glb, path = _build_textured_triangle_glb(
+        asset_tmp_path,
+        "non_uniform_node_scale",
+        first_attribute="NORMAL",
+        vertex_normal=np.full(3, 1.0 / np.sqrt(3.0)),
+        node_scale=(2.0, 0.5, 0.5),
+    )
+    glb.save_binary(path)
+    return path
+
+
+@pytest.fixture
+def two_tori_mjcfs(asset_tmp_path):
+    torus = trimesh.creation.torus(major_radius=0.1, minor_radius=0.03)
+    mjcfs = []
+    # Models "a" and "b" are files stating their mesh files relative to meshdir and assetdir respectively, and "c" is an
+    # XML string stating an absolute path. Every model also carries an inline vertex mesh with an empty file attribute.
+    cases = (
+        ("a", asset_tmp_path / "two_tori" / "two_tori_a.xml", "meshdir"),
+        ("b", asset_tmp_path / "two_tori" / "two_tori_b.xml", "assetdir"),
+        ("c", None, None),
+    )
+    for suffix, mjcf_path, dir_attr in cases:
+        torus_path = asset_tmp_path / f"torus_{suffix}.obj"
+        torus.export(torus_path)
+        mjcf = ET.Element("mujoco", model=f"two_tori_{suffix}")
+        if dir_attr is not None:
+            ET.SubElement(mjcf, "compiler", **{dir_attr: ".."})
+        asset = ET.SubElement(mjcf, "asset")
+        for mesh_name in ("torus_a", "torus_b"):
+            mesh_file = str(torus_path) if mjcf_path is None else torus_path.name
+            ET.SubElement(asset, "mesh", name=mesh_name, file=mesh_file)
+        ET.SubElement(asset, "mesh", name="tet", file="", vertex="0 0 0 0.02 0 0 0 0.02 0 0 0 0.02")
+        worldbody = ET.SubElement(mjcf, "worldbody")
+        body = ET.SubElement(worldbody, "body", name="body")
+        ET.SubElement(body, "freejoint")
+        ET.SubElement(body, "geom", name="torus_a", type="mesh", mesh="torus_a")
+        ET.SubElement(body, "geom", name="torus_b", type="mesh", mesh="torus_b", pos="0 0 0.1")
+        ET.SubElement(body, "geom", name="cap", type="box", size="0.02 0.02 0.02", pos="0 0 0.2", friction="0.5")
+        ET.SubElement(body, "geom", name="tet", type="mesh", mesh="tet", pos="0 0 0.3", friction="0.8")
+        if mjcf_path is None:
+            mjcfs.append(ET.tostring(mjcf, encoding="unicode"))
+        else:
+            mjcf_path.parent.mkdir(exist_ok=True)
+            ET.ElementTree(mjcf).write(mjcf_path)
+            mjcfs.append(str(mjcf_path))
+    return tuple(mjcfs)
 
 
 @pytest.fixture
@@ -675,6 +912,16 @@ def textured_mjcf():
     ET.SubElement(worldbody, "geom", name="capsule_repeated", type="capsule", size="2 3", material="repeated")
     ET.SubElement(worldbody, "geom", name="cylinder_repeated", type="cylinder", size="2 3", material="repeated")
     ET.SubElement(worldbody, "geom", name="box_uniform", type="box", size="2 3 4", material="uniform")
+    ET.SubElement(
+        worldbody,
+        "geom",
+        name="box_uniform_collision",
+        type="box",
+        size="2 3 4",
+        material="uniform",
+        contype="1",
+        conaffinity="1",
+    )
     ET.SubElement(worldbody, "geom", name="mesh_generated", type="mesh", mesh="plain_mesh", material="repeated")
     ET.SubElement(
         worldbody,
@@ -903,6 +1150,7 @@ def all_joints_mjcf():
         name="/worldbody/base/prismatic_box_joint",
         type="slide",
         axis="0. 0. 1.",
+        pos="0.03 -0.02 0.05",
         range="-0.1 0.4",
         stiffness="50.0",
         damping="5.0",
@@ -921,6 +1169,7 @@ def all_joints_mjcf():
         name="/worldbody/base/revolute_box_joint",
         type="hinge",
         axis="0. 0. 1.",
+        pos="-0.04 0.06 -0.01",
         range="-45 45",
         stiffness="50.0",
         damping="5.0",
@@ -930,6 +1179,15 @@ def all_joints_mjcf():
     spherical_box = ET.SubElement(base, "body", name="/worldbody/base/spherical_box", pos="0.5 0. 0.2")
     ET.SubElement(spherical_box, "geom", type="box", size="0.2 0.2 0.2", pos="0. 0. 0.")
     ET.SubElement(spherical_box, "joint", name="/worldbody/base/spherical_box_joint", type="ball")
+
+    # Revolute and prismatic joint branches whose USD counterparts are generic joints reduced to one DOF
+    for name, joint_type, pos in (
+        ("generic_revolute", "hinge", "0. -0.5 0.2"),
+        ("generic_prismatic", "slide", "-0.5 -0.5 0.2"),
+    ):
+        generic_box = ET.SubElement(base, "body", name=f"/worldbody/base/{name}_box", pos=pos)
+        ET.SubElement(generic_box, "geom", type="box", size="0.2 0.2 0.2")
+        ET.SubElement(generic_box, "joint", name=f"/worldbody/base/{name}_box_joint", type=joint_type, axis="0. 0. 1.")
 
     # Fixed joint branch (no joint element means fixed in MJCF)
     fixed_box = ET.SubElement(base, "body", name="/worldbody/base/fixed_box", pos="-0.5 0.5 0.2")
@@ -941,7 +1199,7 @@ def all_joints_mjcf():
     ET.SubElement(free_box, "geom", type="box", size="0.2 0.2 0.2", pos="0. 0. 0.")
     ET.SubElement(free_box, "joint", name="/worldbody/free_box_joint", type="free")
 
-    # Add actuators for PD controllers (prismatic and revolute only)
+    # Add actuators for PD controllers (prismatic, revolute and spherical)
     actuator = ET.SubElement(mjcf, "actuator")
     ET.SubElement(
         actuator,
@@ -961,6 +1219,27 @@ def all_joints_mjcf():
         gainprm="120.0 0 0",
         biasprm="0 -120.0 -12.0",
     )
+    # Genesis reads a ball joint actuator with a unit gear as the same PD gains on each of the three DOFs
+    ET.SubElement(
+        actuator,
+        "general",
+        name="/worldbody/base/spherical_box_joint_actuator",
+        joint="/worldbody/base/spherical_box_joint",
+        gear="1 1 1 0 0 0",
+        biastype="affine",
+        gainprm="120.0 0 0",
+        biasprm="0 -120.0 -12.0",
+    )
+    for name in ("generic_revolute", "generic_prismatic"):
+        ET.SubElement(
+            actuator,
+            "general",
+            name=f"/worldbody/base/{name}_box_joint_actuator",
+            joint=f"/worldbody/base/{name}_box_joint",
+            biastype="affine",
+            gainprm="120.0 0 0",
+            biasprm="0 -120.0 -12.0",
+        )
 
     return mjcf
 
@@ -999,6 +1278,8 @@ def all_joints_usd(asset_tmp_path, all_joints_mjcf: ET.ElementTree, request):
     prismatic_box_size = to_array(prismatic_box_geom.get("size"))
     prismatic_joint = prismatic_box_body.find("joint[@name='/worldbody/base/prismatic_box_joint']")
     prismatic_range = to_array(prismatic_joint.get("range"))
+    # MJCF anchors the joint in the child body frame; USD wants that same point in each of the two body frames.
+    prismatic_anchor = to_array(prismatic_joint.get("pos"))
 
     # Revolute box
     revolute_box_body = base_body.find("body[@name='/worldbody/base/revolute_box']")
@@ -1008,6 +1289,7 @@ def all_joints_usd(asset_tmp_path, all_joints_mjcf: ET.ElementTree, request):
     revolute_box_size = to_array(revolute_box_geom.get("size"))
     revolute_joint = revolute_box_body.find("joint[@name='/worldbody/base/revolute_box_joint']")
     revolute_range = to_array(revolute_joint.get("range"))
+    revolute_anchor = to_array(revolute_joint.get("pos"))
 
     # Spherical box
     spherical_box_body = base_body.find("body[@name='/worldbody/base/spherical_box']")
@@ -1073,8 +1355,8 @@ def all_joints_usd(asset_tmp_path, all_joints_mjcf: ET.ElementTree, request):
     prismatic_joint_prim.CreateAxisAttr().Set("Z")
     prismatic_joint_prim.CreateLowerLimitAttr().Set(prismatic_range[0])
     prismatic_joint_prim.CreateUpperLimitAttr().Set(prismatic_range[1])
-    prismatic_joint_prim.CreateLocalPos0Attr().Set(Gf.Vec3f(0.0, 0.0, 0.0))
-    prismatic_joint_prim.CreateLocalPos1Attr().Set(Gf.Vec3f(0.0, 0.0, 0.0))
+    prismatic_joint_prim.CreateLocalPos0Attr().Set(Gf.Vec3f(*(prismatic_box_pos + prismatic_anchor)))
+    prismatic_joint_prim.CreateLocalPos1Attr().Set(Gf.Vec3f(*prismatic_anchor))
     prismatic_joint_prim.GetPrim().CreateAttribute("linear:stiffness", Sdf.ValueTypeNames.Float).Set(50.0)
     prismatic_joint_prim.GetPrim().CreateAttribute("linear:damping", Sdf.ValueTypeNames.Float).Set(5.0)
     prismatic_drive_api = UsdPhysics.DriveAPI.Apply(prismatic_joint_prim.GetPrim(), "linear")
@@ -1095,13 +1377,14 @@ def all_joints_usd(asset_tmp_path, all_joints_mjcf: ET.ElementTree, request):
     revolute_joint_prim.CreateAxisAttr().Set("Z")
     revolute_joint_prim.CreateLowerLimitAttr().Set(revolute_range[0])
     revolute_joint_prim.CreateUpperLimitAttr().Set(revolute_range[1])
-    revolute_joint_prim.CreateLocalPos0Attr().Set(Gf.Vec3f(0.0, 0.0, 0.0))
-    revolute_joint_prim.CreateLocalPos1Attr().Set(Gf.Vec3f(0.0, 0.0, 0.0))
-    revolute_joint_prim.GetPrim().CreateAttribute("stiffness", Sdf.ValueTypeNames.Float).Set(50.0)
-    revolute_joint_prim.GetPrim().CreateAttribute("angular:damping", Sdf.ValueTypeNames.Float).Set(5.0)
+    revolute_joint_prim.CreateLocalPos0Attr().Set(Gf.Vec3f(*(revolute_box_pos + revolute_anchor)))
+    revolute_joint_prim.CreateLocalPos1Attr().Set(Gf.Vec3f(*revolute_anchor))
+    # USD specifies every angular gain per degree, while the MJCF gains are per radian.
+    revolute_joint_prim.GetPrim().CreateAttribute("stiffness", Sdf.ValueTypeNames.Float).Set(np.deg2rad(50.0))
+    revolute_joint_prim.GetPrim().CreateAttribute("angular:damping", Sdf.ValueTypeNames.Float).Set(np.deg2rad(5.0))
     revolute_drive_api = UsdPhysics.DriveAPI.Apply(revolute_joint_prim.GetPrim(), "angular")
-    revolute_drive_api.CreateStiffnessAttr().Set(120.0)
-    revolute_drive_api.CreateDampingAttr().Set(12.0)
+    revolute_drive_api.CreateStiffnessAttr().Set(np.deg2rad(120.0))
+    revolute_drive_api.CreateDampingAttr().Set(np.deg2rad(12.0))
 
     # Create spherical box
     spherical_box = UsdGeom.Cube.Define(stage, "/worldbody/base/spherical_box")
@@ -1116,6 +1399,32 @@ def all_joints_usd(asset_tmp_path, all_joints_mjcf: ET.ElementTree, request):
     spherical_joint_prim.CreateBody1Rel().SetTargets([spherical_box.GetPrim().GetPath()])
     spherical_joint_prim.CreateLocalPos0Attr().Set(Gf.Vec3f(0.0, 0.0, 0.0))
     spherical_joint_prim.CreateLocalPos1Attr().Set(Gf.Vec3f(0.0, 0.0, 0.0))
+    # Per-degree gains, as for the revolute drive, matching the ball joint actuator of the MJCF counterpart
+    for dof_name in ("rotX", "rotY", "rotZ"):
+        spherical_drive_api = UsdPhysics.DriveAPI.Apply(spherical_joint_prim.GetPrim(), dof_name)
+        spherical_drive_api.CreateStiffnessAttr().Set(np.deg2rad(120.0))
+        spherical_drive_api.CreateDampingAttr().Set(np.deg2rad(12.0))
+
+    # Create generic joints whose only configured DOF is driven, which reduces them to revolute and prismatic joints.
+    # Their drives are named after that DOF (rotZ, transZ), with per-degree gains for the rotation.
+    for name, dof_name, kp, kv in (
+        ("generic_revolute", "rotZ", np.deg2rad(120.0), np.deg2rad(12.0)),
+        ("generic_prismatic", "transZ", 120.0, 12.0),
+    ):
+        generic_box_body = base_body.find(f"body[@name='/worldbody/base/{name}_box']")
+        generic_box_pos = to_array(generic_box_body.get("pos"))
+        generic_box_size = to_array(generic_box_body.find("geom[@type='box']").get("size"))
+        generic_box = UsdGeom.Cube.Define(stage, f"/worldbody/base/{name}_box")
+        generic_box.AddTranslateOp().Set(Gf.Vec3d(*generic_box_pos))
+        generic_box.GetSizeAttr().Set(generic_box_size[0] * 2.0)
+        UsdPhysics.RigidBodyAPI.Apply(generic_box.GetPrim())
+        generic_joint_prim = UsdPhysics.Joint.Define(stage, f"/worldbody/base/{name}_box_joint")
+        generic_joint_prim.CreateBody0Rel().SetTargets([base.GetPrim().GetPath()])
+        generic_joint_prim.CreateBody1Rel().SetTargets([generic_box.GetPrim().GetPath()])
+        generic_joint_prim.CreateLocalPos0Attr().Set(Gf.Vec3f(*generic_box_pos))
+        generic_drive_api = UsdPhysics.DriveAPI.Apply(generic_joint_prim.GetPrim(), dof_name)
+        generic_drive_api.CreateStiffnessAttr().Set(kp)
+        generic_drive_api.CreateDampingAttr().Set(kv)
 
     # Create fixed box
     fixed_box = UsdGeom.Cube.Define(stage, "/worldbody/base/fixed_box")
@@ -1420,8 +1729,9 @@ def collision_approximation_usd(asset_tmp_path):
 
 @pytest.fixture(scope="session")
 def collision_filtering_usd(asset_tmp_path):
-    """Two rigid bodies with in-model collision filtering: one via FilteredPairsAPI between its two
-    collision cubes, one via CollisionGroups (A filters B, plus an ungrouped collider)."""
+    """Two articulations whose child links overlap their base link, with in-model collision filtering: one via
+    FilteredPairsAPI between its two links, one via CollisionGroups (A filters B). Two child links of the latter carry
+    a second collider reaching into the base, only one of their two colliders being in group B."""
     usd_file = str(asset_tmp_path / "collision_filtering.usda")
     stage = Usd.Stage.CreateNew(usd_file)
     UsdGeom.SetStageUpAxis(stage, "Z")
@@ -1430,55 +1740,55 @@ def collision_filtering_usd(asset_tmp_path):
     root_prim = stage.DefinePrim("/root", "Xform")
     stage.SetDefaultPrim(root_prim)
 
-    pair_body = stage.DefinePrim("/root/pair_body", "Xform")
-    UsdPhysics.RigidBodyAPI.Apply(pair_body)
-    for name, x in (("col_a", 0.0), ("col_b", 0.3)):
-        cube = UsdGeom.Cube.Define(stage, f"/root/pair_body/{name}")
-        cube.GetSizeAttr().Set(0.2)
-        cube.AddTranslateOp().Set(Gf.Vec3d(x, 0.0, 0.1))
-        UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
+    # Each link states its name, its position in the base frame, and the position of its second collider if any, which
+    # reaches 1 cm deep into the base as the first collider of the links beside it does.
+    for body_name, body_pos_y, links_spec in (
+        ("pair_body", 0.0, (("col_a", (0.0, 0.0), None), ("col_b", (0.19, 0.0), None))),
+        (
+            "group_body",
+            1.0,
+            (
+                ("col_c", (0.0, 0.0), None),
+                ("col_d", (0.19, 0.0), None),
+                ("col_e", (-0.19, 0.0), (0.05, 0.0)),
+                ("col_f", (0.0, 0.21), (0.0, -0.07)),
+            ),
+        ),
+    ):
+        base_path = f"/root/{body_name}/{links_spec[0][0]}"
+        for link_name, link_pos, extra_pos in links_spec:
+            link = UsdGeom.Xform.Define(stage, f"/root/{body_name}/{link_name}")
+            link.AddTranslateOp().Set(Gf.Vec3d(link_pos[0], body_pos_y + link_pos[1], 0.1))
+            UsdPhysics.RigidBodyAPI.Apply(link.GetPrim())
+            cube = UsdGeom.Cube.Define(stage, f"{link.GetPath()}/collider")
+            cube.GetSizeAttr().Set(0.2)
+            UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
+            if extra_pos is not None:
+                cube = UsdGeom.Cube.Define(stage, f"{link.GetPath()}/collider_extra")
+                cube.GetSizeAttr().Set(0.1)
+                cube.AddTranslateOp().Set(Gf.Vec3d(*extra_pos, 0.0))
+                UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
+            if link_name != links_spec[0][0]:
+                joint = UsdPhysics.RevoluteJoint.Define(stage, f"/root/{body_name}/{link_name}_joint")
+                joint.CreateBody0Rel().SetTargets([base_path])
+                joint.CreateBody1Rel().SetTargets([link.GetPath()])
+                joint.CreateAxisAttr().Set("Z")
+                joint.CreateLocalPos0Attr().Set(Gf.Vec3f(*link_pos, 0.0))
+                joint.CreateLocalPos1Attr().Set(Gf.Vec3f(0.0, 0.0, 0.0))
     UsdPhysics.FilteredPairsAPI.Apply(stage.GetPrimAtPath("/root/pair_body/col_a")).CreateFilteredPairsRel().AddTarget(
         "/root/pair_body/col_b"
     )
 
-    group_body = stage.DefinePrim("/root/group_body", "Xform")
-    UsdPhysics.RigidBodyAPI.Apply(group_body)
-    UsdGeom.Xform(group_body).AddTranslateOp().Set(Gf.Vec3d(0.0, 1.0, 0.0))
-    for name, x in (("col_c", 0.0), ("col_d", 0.3), ("col_e", 0.6)):
-        cube = UsdGeom.Cube.Define(stage, f"/root/group_body/{name}")
-        cube.GetSizeAttr().Set(0.2)
-        cube.AddTranslateOp().Set(Gf.Vec3d(x, 0.0, 0.1))
-        UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
     group_a = UsdPhysics.CollisionGroup.Define(stage, "/root/collision_groups/A")
     group_b = UsdPhysics.CollisionGroup.Define(stage, "/root/collision_groups/B")
     group_a.GetCollidersCollectionAPI().CreateIncludesRel().AddTarget("/root/group_body/col_c")
-    group_b.GetCollidersCollectionAPI().CreateIncludesRel().AddTarget("/root/group_body/col_d")
+    for collider_path in (
+        "/root/group_body/col_d",
+        "/root/group_body/col_e/collider_extra",
+        "/root/group_body/col_f/collider",
+    ):
+        group_b.GetCollidersCollectionAPI().CreateIncludesRel().AddTarget(collider_path)
     group_a.CreateFilteredGroupsRel().AddTarget("/root/collision_groups/B")
-
-    stage.Save()
-    return usd_file
-
-
-@pytest.fixture(scope="session")
-def cross_entity_filtering_usd(asset_tmp_path):
-    """Two separate rigid bodies (split into two entities by add_stage) with a FilteredPairsAPI
-    relationship spanning them."""
-    usd_file = str(asset_tmp_path / "cross_entity_filtering.usda")
-    stage = Usd.Stage.CreateNew(usd_file)
-    UsdGeom.SetStageUpAxis(stage, "Z")
-    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
-
-    root_prim = stage.DefinePrim("/root", "Xform")
-    stage.SetDefaultPrim(root_prim)
-
-    for name in ("body_a", "body_b"):
-        cube = UsdGeom.Cube.Define(stage, f"/root/{name}")
-        cube.GetSizeAttr().Set(0.2)
-        UsdPhysics.RigidBodyAPI.Apply(cube.GetPrim())
-        UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
-    UsdPhysics.FilteredPairsAPI.Apply(stage.GetPrimAtPath("/root/body_a")).CreateFilteredPairsRel().AddTarget(
-        "/root/body_b"
-    )
 
     stage.Save()
     return usd_file
